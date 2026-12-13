@@ -235,6 +235,15 @@ The implementation and tests live together in [src/layout.zig](src/layout.zig).
   is the last character with width on a non-final row, or the line break
   or end of text on the final row. A row without visible characters leads
   to the line break or end of text.
+- **`layout.Rows` starts at the visual row containing a byte offset** and
+  continues across document lines to the end of the text. Each row carries
+  its zero-based document line number. An offset at a wrap belongs to the
+  following row; LF and EOF belong to the final row of their line.
+- **`layout.moveRows` moves up or down a count of visual rows** at positive
+  text width, stopping at the first or last row. Moving up measures wrapped
+  rows forward from document line starts, visiting each crossed line once
+  and at most twice for the destination line. Neither operation allocates
+  or keeps a document-wide index of wraps.
 
 ## Current selection behavior
 

@@ -173,6 +173,102 @@ pub const LineLayout = struct {
     }
 };
 
+/// One visual row and the zero-based document line it belongs to.
+pub const DocumentRow = struct {
+    line: usize,
+    visual: VisualRow,
+};
+
+/// Only the far boundary of an adjacent line needs a rope lookup: the
+/// near one is across the LF from the line we just visited.
+fn lineStart(doc: *const Document, number: usize) ByteOffset {
+    return doc.rope.pointToOffset(.{ .row = number, .column = 0 });
+}
+
+fn lineEnd(doc: *const Document, number: usize) ByteOffset {
+    return if (number + 1 == doc.lineCount()) doc.len() else lineStart(doc, number + 1) - 1;
+}
+
+/// Iterate from the visual row containing `anchor` through the end of the
+/// document. As with LineLayout, an edit invalidates the iterator.
+pub const Rows = struct {
+    anchor: ByteOffset,
+    line: usize,
+    layout: LineLayout,
+
+    /// `anchor` must be a code-point boundary, possibly EOF.
+    pub fn init(doc: *const Document, anchor: ByteOffset, options: Options) Rows {
+        const point = doc.offsetToPoint(anchor) catch unreachable;
+        return .{
+            .anchor = anchor,
+            .line = point.row,
+            .layout = LineLayout.init(doc, .{
+                .start = anchor - point.column,
+                .end = lineEnd(doc, point.row),
+            }, options),
+        };
+    }
+
+    pub fn next(self: *Rows) ?DocumentRow {
+        const options = self.layout.options;
+        if (options.width == 0) return null;
+        while (true) {
+            while (self.layout.next()) |row| {
+                // Only a final row owns the position at its end.
+                if (self.anchor < row.range.end or row.last)
+                    return .{ .line = self.line, .visual = row };
+            }
+            const doc = self.layout.chars.doc;
+            if (self.layout.end == doc.len()) return null;
+            self.line += 1;
+            self.layout = LineLayout.init(doc, .{
+                .start = self.layout.end + 1,
+                .end = lineEnd(doc, self.line),
+            }, options);
+        }
+    }
+};
+
+pub const Direction = enum { up, down };
+
+/// Move from the row containing `anchor`, stopping at the first or last
+/// visual row. Requires a positive text width and a code-point boundary.
+pub fn moveRows(doc: *const Document, anchor: ByteOffset, direction: Direction, count: usize, options: Options) DocumentRow {
+    std.debug.assert(options.width > 0);
+    var rows = Rows.init(doc, anchor, options);
+    if (direction == .down or count == 0) {
+        var result = rows.next().?;
+        for (0..count) |_| result = rows.next() orelse break;
+        return result;
+    }
+
+    // Count rows before the anchor. Moving past the start of a line costs
+    // one more step and lands on the preceding line's final visual row.
+    var remaining = count;
+    var number = rows.line;
+    var line: Range = .{ .start = rows.layout.chars.at, .end = rows.layout.end };
+    var index = position(doc, line, anchor, options).row;
+    while (remaining > index and number > 0) {
+        remaining -= index + 1;
+        number -= 1;
+        line.end = line.start - 1;
+        line.start = lineStart(doc, number);
+        var previous = LineLayout.init(doc, line, options);
+        index = 0;
+        while (previous.next()) |row| : (index += 1) {
+            if (row.last) {
+                if (remaining == 0) return .{ .line = number, .visual = row };
+                break;
+            }
+        }
+    }
+
+    // Only the destination line needs a second pass, regardless of count.
+    var target = LineLayout.init(doc, line, options);
+    for (0..index -| remaining) |_| _ = target.next();
+    return .{ .line = number, .visual = target.next().? };
+}
+
 const ExpectedRow = struct {
     end: ByteOffset,
     indent: usize = 0,
@@ -377,4 +473,84 @@ test "visible characters round trip across reflow, reduced indentation and repla
             try std.testing.expectEqual(offset, offsetAtColumn(&doc, row, pos.column, options));
         }
     }
+}
+
+test "counted movement agrees with forward traversal across wraps, empty lines and LF" {
+    var doc = try Document.init("ab\nabcdefghijk\t日\n\n\n0123456789abcdefg\n", std.testing.allocator);
+    defer doc.deinit();
+    const options: Options = .{ .width = 10, .tab_width = 4 };
+    // The tab advances from 5 to 8 and 日 fills the continuation exactly.
+    // Its LF therefore has a row of its own before the two empty lines.
+    const expected = [_]struct { line: usize, start: ByteOffset, end: ByteOffset }{
+        .{ .line = 0, .start = 0, .end = 2 },
+        .{ .line = 1, .start = 3, .end = 13 },
+        .{ .line = 1, .start = 13, .end = 18 },
+        .{ .line = 1, .start = 18, .end = 18 },
+        .{ .line = 2, .start = 19, .end = 19 },
+        .{ .line = 3, .start = 20, .end = 20 },
+        .{ .line = 4, .start = 21, .end = 31 },
+        .{ .line = 4, .start = 31, .end = 37 },
+        .{ .line = 4, .start = 37, .end = 38 },
+        .{ .line = 5, .start = 39, .end = 39 },
+    };
+    var rows = Rows.init(&doc, 0, options);
+    var sequence: [expected.len]DocumentRow = undefined;
+    for (expected, &sequence) |want, *row| {
+        row.* = rows.next() orelse return error.MissingRow;
+        try std.testing.expectEqual(want.line, row.line);
+        try std.testing.expectEqual(Range{ .start = want.start, .end = want.end }, row.visual.range);
+    }
+    try std.testing.expect(rows.next() == null);
+
+    for (sequence, 0..) |from, i| {
+        const anchor = from.visual.range.start;
+        for (sequence, 0..) |to, j| {
+            const moved = if (j < i)
+                moveRows(&doc, anchor, .up, i - j, options)
+            else
+                moveRows(&doc, anchor, .down, j - i, options);
+            try std.testing.expectEqual(to, moved);
+        }
+    }
+    const far = std.math.maxInt(usize);
+    try std.testing.expectEqual(sequence[0], moveRows(&doc, 35, .up, far, options));
+    try std.testing.expectEqual(sequence[9], moveRows(&doc, 14, .down, far, options));
+}
+
+test "the same anchor starts at its containing row after reflow" {
+    var doc = try Document.init("abc\nabcdefghijk\tX\nz", std.testing.allocator);
+    defer doc.deinit();
+    const narrow: Options = .{ .width = 10, .tab_width = 4 };
+    const wide: Options = .{ .width = 16, .tab_width = 4 };
+    // X is at byte 16. The continuation starts at k, byte 14.
+    var rows = Rows.init(&doc, 16, narrow);
+    const wrapped = rows.next().?;
+    try std.testing.expectEqual(14, wrapped.visual.range.start);
+    try std.testing.expectEqual(wrapped, moveRows(&doc, 14, .up, 0, narrow));
+    try std.testing.expectEqual(wrapped, moveRows(&doc, 17, .down, 0, narrow));
+    try std.testing.expectEqual(4, moveRows(&doc, 16, .up, 1, narrow).visual.range.start);
+    const following = rows.next().?;
+    try std.testing.expectEqual(18, following.visual.range.start);
+    try std.testing.expect(rows.next() == null);
+
+    var reflowed = Rows.init(&doc, 16, wide);
+    try std.testing.expectEqual(4, reflowed.next().?.visual.range.start);
+    try std.testing.expectEqual(following, reflowed.next().?);
+    try std.testing.expectEqual(0, moveRows(&doc, 16, .up, 1, wide).visual.range.start);
+
+    var hidden = Rows.init(&doc, 16, .{ .width = 0, .tab_width = 4 });
+    try std.testing.expect(hidden.next() == null);
+}
+
+test "an empty document has just the EOF row in both directions" {
+    var doc = try Document.init("", std.testing.allocator);
+    defer doc.deinit();
+    const options: Options = .{ .width = 1, .tab_width = 4 };
+    var rows = Rows.init(&doc, 0, options);
+    const only = rows.next().?;
+    try std.testing.expectEqual(Range{ .start = 0, .end = 0 }, only.visual.range);
+    try std.testing.expect(only.visual.last and !only.visual.continuation);
+    try std.testing.expect(rows.next() == null);
+    try std.testing.expectEqual(only, moveRows(&doc, 0, .up, 1, options));
+    try std.testing.expectEqual(only, moveRows(&doc, 0, .down, 1, options));
 }
