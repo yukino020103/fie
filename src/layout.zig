@@ -26,15 +26,87 @@ pub const VisualRow = struct {
     /// Occupied columns, including the indent.
     width: usize,
     continuation: bool,
+    /// Only the last row includes the cursor position at LF or EOF.
+    last: bool,
+};
+
+pub const VisualPosition = struct {
+    /// Zero-based visual row within the document line.
+    row: usize,
+    /// Display columns before the character, including virtual indentation.
+    column: usize,
+};
+
+/// Locate a code-point boundary in `line`, including its end. The line must
+/// come from `doc.lineAt` and the text area must have positive width.
+pub fn position(doc: *const Document, line: Range, offset: ByteOffset, options: Options) VisualPosition {
+    std.debug.assert(options.width > 0 and line.start <= offset and offset <= line.end);
+    var rows = LineLayout.init(doc, line, options);
+    var index: usize = 0;
+    while (!rows.done) : (index += 1) {
+        switch (rows.scan(offset)) {
+            .column => |col| return .{ .row = index, .column = col },
+            .row => |row| if (row.last) {
+                std.debug.assert(offset == line.end);
+                return .{ .row = index, .column = row.width };
+            },
+        }
+    }
+    unreachable;
+}
+
+/// Resolve a visual column using the same document and options that produced
+/// `row`. Virtual indentation belongs to the first character with width.
+/// Past the text, stay on this row: its last visible character, or LF/EOF
+/// if this is the final row.
+pub fn offsetAtColumn(doc: *const Document, row: VisualRow, column: usize, options: Options) ByteOffset {
+    if (row.last and column >= row.width) return row.range.end;
+    var chars: Characters = .{ .doc = doc, .at = row.range.start };
+    var col = row.indent;
+    var last = row.range.end;
+    while (chars.at < row.range.end) {
+        const ch = chars.peek();
+        const after = columns.after(col, options.displayChar(ch.codepoint), options.tab_width);
+        if (after > col) {
+            if (column < after) return chars.at;
+            last = chars.at;
+        }
+        col = after;
+        chars.advance(ch);
+    }
+    return last;
+}
+
+/// Peek before advancing so a character that doesn't fit starts the next row.
+const Characters = struct {
+    doc: *const Document,
+    at: ByteOffset,
+    chunk: []const u8 = "",
+
+    const Character = struct { codepoint: u21, len: usize };
+
+    fn peek(self: *Characters) Character {
+        if (self.chunk.len == 0) self.chunk = self.doc.rope.chunkAt(self.at);
+        const len = std.unicode.utf8ByteSequenceLength(self.chunk[0]) catch unreachable;
+        const c = if (len <= self.chunk.len)
+            std.unicode.utf8Decode(self.chunk[0..len]) catch unreachable
+        else
+            // Only a code point split between leaves needs a copy.
+            self.doc.charAt(self.at) catch unreachable;
+        return .{ .codepoint = c, .len = len };
+    }
+
+    fn advance(self: *Characters, ch: Character) void {
+        self.at += ch.len;
+        self.chunk = self.chunk[@min(ch.len, self.chunk.len)..];
+    }
 };
 
 /// Soft wrap one line, borrowing the document until the next edit.
 pub const LineLayout = struct {
-    doc: *const Document,
+    chars: Characters,
     options: Options,
-    at: ByteOffset,
     end: ByteOffset,
-    chunk: []const u8 = "",
     hanging: usize,
     continuation: bool = false,
     done: bool,
@@ -43,9 +115,8 @@ pub const LineLayout = struct {
     pub fn init(doc: *const Document, line: Range, options: Options) LineLayout {
         std.debug.assert(options.tab_width > 0);
         return .{
-            .doc = doc,
+            .chars = .{ .doc = doc, .at = line.start },
             .options = options,
-            .at = line.start,
             .end = line.end,
             .hanging = @min(options.tab_width, options.width / 2),
             .done = options.width == 0,
@@ -55,47 +126,50 @@ pub const LineLayout = struct {
     /// A full last row leaves the line break or EOF for an empty continuation.
     pub fn next(self: *LineLayout) ?VisualRow {
         if (self.done) return null;
-        const start = self.at;
+        return self.scan(null).row;
+    }
+
+    const Scan = union(enum) { row: VisualRow, column: usize };
+
+    /// A position lookup can stop as soon as the target fits, without
+    /// scanning the rest of the row or measuring the prefix a second time.
+    fn scan(self: *LineLayout, target: ?ByteOffset) Scan {
+        const start = self.chars.at;
         const limit = self.options.width;
         const tab = self.options.tab_width;
         var indent = if (self.continuation) self.hanging else 0;
         var col = indent;
         // If leading whitespace itself wraps, we have already reached the cap.
         var leading = !self.continuation;
-        while (self.at < self.end) {
-            if (self.chunk.len == 0) self.chunk = self.doc.rope.chunkAt(self.at);
-            const len = std.unicode.utf8ByteSequenceLength(self.chunk[0]) catch unreachable;
-            const c = if (len <= self.chunk.len)
-                std.unicode.utf8Decode(self.chunk[0..len]) catch unreachable
-            else
-                // Only a code point split between leaves needs a copy.
-                self.doc.charAt(self.at) catch unreachable;
-
-            const after = columns.after(col, self.options.displayChar(c), tab);
+        while (self.chars.at < self.end) {
+            const ch = self.chars.peek();
+            var after = columns.after(col, self.options.displayChar(ch.codepoint), tab);
             if (after > limit) {
                 if (col > indent) break;
                 // Give a wide character room before consuming any text columns.
                 indent -= after - limit;
-                col = limit;
-            } else {
-                col = after;
+                col = indent;
+                after = limit;
             }
+            // Test only after wrapping: the next row owns a boundary character.
+            if (target == self.chars.at) return .{ .column = col };
+            col = after;
             if (leading) {
-                leading = c == ' ' or c == '\t';
+                leading = ch.codepoint == ' ' or ch.codepoint == '\t';
                 if (leading) self.hanging = @min(col + tab, limit / 2);
             }
-            self.at += len;
-            self.chunk = self.chunk[@min(len, self.chunk.len)..];
+            self.chars.advance(ch);
         }
+        self.done = self.chars.at == self.end and col < limit;
         const row: VisualRow = .{
-            .range = .{ .start = start, .end = self.at },
+            .range = .{ .start = start, .end = self.chars.at },
             .indent = indent,
             .width = col,
             .continuation = self.continuation,
+            .last = self.done,
         };
         self.continuation = true;
-        self.done = self.at == self.end and col < limit;
-        return row;
+        return .{ .row = row };
     }
 };
 
@@ -116,6 +190,7 @@ fn expectRows(doc: *const Document, offset: ByteOffset, options: Options, expect
             .indent = want.indent,
             .width = want.width,
             .continuation = i != 0,
+            .last = i + 1 == expected.len,
         }, row);
         start = want.end;
     }
@@ -212,8 +287,94 @@ test "a code point split across rope leaves wraps whole" {
     var doc = try Document.init(&source, std.testing.allocator);
     defer doc.deinit();
     try std.testing.expectEqual(1024, doc.rope.chunkAt(0).len);
-    try expectRows(&doc, 0, .{ .width = 1024, .tab_width = 4 }, &.{
+    const options: Options = .{ .width = 1024, .tab_width = 4 };
+    try expectRows(&doc, 0, options, &.{
         .{ .end = 1023, .width = 1023 },
         .{ .end = 1028, .indent = 4, .width = 8 },
     });
+    try expectPosition(&doc, options, 1023, 1, 4);
+    try expectPosition(&doc, options, 1026, 1, 6);
+    const wider: Options = .{ .width = 1030, .tab_width = 4 };
+    var rows = LineLayout.init(&doc, try doc.lineAt(0), wider);
+    const row = rows.next().?;
+    try std.testing.expectEqual(1023, offsetAtColumn(&doc, row, 1024, wider));
+    try std.testing.expectEqual(1026, offsetAtColumn(&doc, row, 1025, wider));
+}
+
+fn expectPosition(doc: *const Document, options: Options, offset: ByteOffset, row: usize, column: usize) !void {
+    const line = try doc.lineAt(offset);
+    const expected: VisualPosition = .{ .row = row, .column = column };
+    try std.testing.expectEqual(expected, position(doc, line, offset, options));
+}
+
+test "a wrap boundary belongs to the new row and tabs use its visual columns" {
+    var doc = try Document.init("abc\nabcdefghijk\tX\nxyz", std.testing.allocator);
+    defer doc.deinit();
+    const options: Options = .{ .width = 10, .tab_width = 4 };
+    try expectPosition(&doc, options, 13, 0, 9);
+    try expectPosition(&doc, options, 14, 1, 4);
+    try expectPosition(&doc, options, 15, 1, 5);
+    try expectPosition(&doc, options, 16, 1, 8);
+    try expectPosition(&doc, options, 17, 1, 9);
+
+    var rows = LineLayout.init(&doc, try doc.lineAt(4), options);
+    _ = rows.next();
+    const row = rows.next().?;
+    // Indentation and k, then three tab columns, X, LF and past the edge.
+    for ([_]ByteOffset{ 14, 14, 14, 14, 14, 15, 15, 15, 16, 17, 17 }, 0..) |offset, col| {
+        try std.testing.expectEqual(offset, offsetAtColumn(&doc, row, col, options));
+    }
+    try expectPosition(&doc, .{ .width = 16, .tab_width = 4 }, 16, 0, 12);
+}
+
+test "unused columns before a wrap stay on the last visible character, not its combining mark" {
+    var doc = try Document.init("ab\u{0301}日x", std.testing.allocator);
+    defer doc.deinit();
+    const options: Options = .{ .width = 3, .tab_width = 4 };
+    try expectPosition(&doc, options, 2, 0, 2);
+    try expectPosition(&doc, options, 4, 1, 1);
+    var rows = LineLayout.init(&doc, try doc.lineAt(0), options);
+    const first = rows.next().?;
+    try std.testing.expectEqual(1, offsetAtColumn(&doc, first, 2, options));
+    try std.testing.expectEqual(1, offsetAtColumn(&doc, first, 20, options));
+    const wide = rows.next().?;
+    for (0..4) |col| try std.testing.expectEqual(4, offsetAtColumn(&doc, wide, col, options));
+    const last = rows.next().?;
+    try std.testing.expectEqual(8, offsetAtColumn(&doc, last, 20, options));
+}
+
+test "empty lines and end-only rows locate LF and EOF even inside virtual indentation" {
+    var doc = try Document.init("\nabc\nabc", std.testing.allocator);
+    defer doc.deinit();
+    const options: Options = .{ .width = 3, .tab_width = 4 };
+    try expectPosition(&doc, options, 0, 0, 0);
+    var empty = LineLayout.init(&doc, try doc.lineAt(0), options);
+    try std.testing.expectEqual(0, offsetAtColumn(&doc, empty.next().?, 7, options));
+    for ([_]ByteOffset{ 4, 8 }) |end| {
+        try expectPosition(&doc, options, end, 1, 1);
+        var rows = LineLayout.init(&doc, try doc.lineAt(end), options);
+        try std.testing.expectEqual(end - 1, offsetAtColumn(&doc, rows.next().?, 3, options));
+        const last = rows.next().?;
+        try std.testing.expectEqual(end, offsetAtColumn(&doc, last, 0, options));
+        try std.testing.expectEqual(end, offsetAtColumn(&doc, last, 1, options));
+    }
+}
+
+test "visible characters round trip across reflow, reduced indentation and replacements" {
+    var doc = try Document.init("a日b\tc\u{0301}d", std.testing.allocator);
+    defer doc.deinit();
+    const line = try doc.lineAt(0);
+    for (1..12) |width| {
+        const options: Options = .{ .width = width, .tab_width = 4 };
+        var rows = LineLayout.init(&doc, line, options);
+        var row = rows.next().?;
+        var index: usize = 0;
+        // Skip the zero-width mark at byte 7. It has no column of its own.
+        for ([_]ByteOffset{ 0, 1, 4, 5, 6, 9, 10 }) |offset| {
+            const pos = position(&doc, line, offset, options);
+            while (index < pos.row) : (index += 1) row = rows.next().?;
+            try std.testing.expect(pos.column < width);
+            try std.testing.expectEqual(offset, offsetAtColumn(&doc, row, pos.column, options));
+        }
+    }
 }

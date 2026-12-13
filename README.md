@@ -210,8 +210,8 @@ The implementation and tests live together in [src/layout.zig](src/layout.zig).
   line from `Document.lineAt`, the available text width and the buffer's
   tab width. Each `next` gives one visual row: its source byte range,
   virtual indentation, occupied width including that indentation, and
-  whether it continues the line. The iterator borrows the document until
-  the next edit and allocates nothing.
+  whether it continues the line or ends it (a row can do both). The
+  iterator borrows the document until the next edit and allocates nothing.
 - **Wrap before the first code point that doesn't fit.** A zero-width
   mark still fits on a full row. Tabs advance to stops measured from the
   start of the visual row, including virtual indentation. A character
@@ -223,6 +223,18 @@ The implementation and tests live together in [src/layout.zig](src/layout.zig).
 - **The line break or end of the document needs a cursor position.**
   A line that fills its last row exactly gets an empty continuation row.
   An empty line occupies one row. At zero text width there are no rows.
+- **Visual positions are relative to one document line.** At positive
+  text width, `layout.position` locates a byte offset by zero-based visual
+  row and column. The first character after a wrap belongs to the new
+  row. A column counts the virtual indentation and the characters before
+  the offset, so a zero-width mark can share a column with the next
+  character.
+- **`layout.offsetAtColumn` stays on the requested visual row.** Virtual
+  indentation leads to the first character with width. All columns of a
+  tab or wide character lead to its first byte. Past the text, the result
+  is the last character with width on a non-final row, or the line break
+  or end of text on the final row. A row without visible characters leads
+  to the line break or end of text.
 
 ## Current selection behavior
 
