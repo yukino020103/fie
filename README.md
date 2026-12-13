@@ -202,6 +202,28 @@ Database's `EastAsianWidth.txt` and `DerivedGeneralCategory.txt`, version
   character covering a column, never one of zero width, or the line's end
   on a line too short. Both scan the line from its start.
 
+## Current text layout behavior
+
+The implementation and tests live together in [src/layout.zig](src/layout.zig).
+
+- **Soft wrapping leaves the document unchanged.** `LineLayout` takes a
+  line from `Document.lineAt`, the available text width and the buffer's
+  tab width. Each `next` gives one visual row: its source byte range,
+  virtual indentation, occupied width including that indentation, and
+  whether it continues the line. The iterator borrows the document until
+  the next edit and allocates nothing.
+- **Wrap before the first code point that doesn't fit.** A zero-width
+  mark still fits on a full row. Tabs advance to stops measured from the
+  start of the visual row, including virtual indentation. A character
+  too wide even for an empty, unindented row displays as `�` in one
+  column; `Options.displayChar` gives the character to display.
+- **Continuation rows hang one tab width past the line's leading spaces
+  and tabs**, capped at half the text width and reduced if needed to fit
+  the first character. Virtual indentation contributes no source bytes.
+- **The line break or end of the document needs a cursor position.**
+  A line that fills its last row exactly gets an empty continuation row.
+  An empty line occupies one row. At zero text width there are no rows.
+
 ## Current selection behavior
 
 The implementation and tests live together in

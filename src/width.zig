@@ -66,8 +66,9 @@ pub fn offsetAtColumn(doc: *const Document, line: Range, target: usize, tab_widt
     return line.end;
 }
 
-/// The column after `c`, which starts at `col`.
-fn after(col: usize, c: u21, tab_width: u8) usize {
+/// The column after `c`, which starts at `col`. A tab advances to the
+/// next multiple of `tab_width`, which must be at least 1.
+pub fn after(col: usize, c: u21, tab_width: u8) usize {
     std.debug.assert(tab_width > 0);
     if (c == '\t') return col + tab_width - col % tab_width;
     return col + codePointWidth(c);
