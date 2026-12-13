@@ -19,7 +19,12 @@ selection set in a buffer. `Registers` hold yanked text that views paste.
 the open files, one buffer each, their views, the registers and the
 languages, and sends keys to the focused view.
 
-## Design principle
+## Design principles
+
+fie is a fully functional, independent terminal text editor. Its graphical
+frontend is a strict functional superset, preserving the same editing
+semantics, keyboard interaction and configuration while extending
+presentation and interaction capabilities.
 
 An editing command either transforms selections or transforms the text
 addressed by those selections.
