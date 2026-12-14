@@ -6,15 +6,29 @@ const Style = vaxis.Style;
 const View = fie.view.View;
 const Viewport = fie.viewport.Viewport;
 const Allocator = std.mem.Allocator;
+const theme = @import("theme.zig");
+const Theme = theme.Theme;
+
+pub const Message = union(enum) { info: []const u8, err: []const u8 };
 
 pub const LineNumbers = enum { none, absolute, relative, hybrid };
 
 pub const Renderer = struct {
     numbers: LineNumbers = .hybrid,
-    focused_line: Style.Underline = .single,
+    styles: Theme,
+    spans: std.ArrayList(fie.highlight.Highlight) = .empty,
+
+    pub fn init(source: *const fie.theme.Theme, depth: theme.Depth) Renderer {
+        return .{ .styles = Theme.init(source, depth) };
+    }
+
+    /// Buffer.highlights grows the reusable span list with the buffer allocator.
+    pub fn deinit(self: *Renderer, gpa: Allocator) void {
+        self.spans.deinit(gpa);
+    }
 
     /// The viewport supplies the same text width for drawing and key dispatch.
-    pub fn fit(self: Renderer, viewport: *Viewport, screen: *const vaxis.Screen, prompting: bool) void {
+    pub fn fit(self: *const Renderer, viewport: *Viewport, screen: *const vaxis.Screen, prompting: bool) void {
         const digits = std.fmt.count("{d}", .{viewport.buffer.document.lineCount()});
         const gutter = @max(3, digits) + 1;
         viewport.width = if (self.numbers != .none and screen.width > gutter) screen.width - gutter else screen.width;
@@ -22,9 +36,10 @@ pub const Renderer = struct {
     }
 
     /// Frame storage and document bytes must remain valid through present().
-    pub fn draw(self: Renderer, frame: Allocator, screen: *vaxis.Screen, view: *const View, viewport: *const Viewport, path: []const u8, message: ?[]const u8, prompt: ?[]const u8) !void {
+    pub fn draw(self: *Renderer, frame: Allocator, screen: *vaxis.Screen, view: *const View, viewport: *const Viewport, path: []const u8, message: ?Message, prompt: ?[]const u8) !void {
         if (screen.height == 0 or screen.width == 0) return;
-        screen.clear();
+        const styles = &self.styles;
+        @memset(screen.buf, .{ .style = styles.role(.text) });
         const doc = &view.buffer.document;
         const set = view.selectionSet();
         const cursor = set.items.items[set.primary].cursor(doc);
@@ -32,10 +47,23 @@ pub const Renderer = struct {
         const underline = view.mode != .select and set.items.items.len == 1;
         const gutter = screen.width - viewport.width;
         const options: fie.layout.Options = .{ .width = viewport.width, .tab_width = view.buffer.tab_width };
-        var rows = viewport.visibleRows();
+        // Keep just the visible geometry so one clipped query serves every
+        // wrapped row, even when the first row starts inside a capture.
+        const storage = try frame.alloc(fie.layout.DocumentRow, viewport.height);
+        var iterator = viewport.visibleRows();
+        var count: usize = 0;
+        while (iterator.next()) |row| : (count += 1) storage[count] = row;
+        const rows = storage[0..count];
+        self.spans.clearRetainingCapacity();
+        if (rows.len > 0 and view.buffer.syntax != null) {
+            try view.buffer.highlights(.{
+                .start = rows[0].visual.range.start,
+                .end = rows[rows.len - 1].visual.range.end,
+            }, &self.spans);
+        }
+        var syntax: SyntaxScan = .{ .styles = styles, .spans = self.spans.items };
         var selections = SelectionScan.init(view);
-        var y: usize = 0;
-        while (rows.next()) |row| : (y += 1) {
+        for (rows, 0..) |row, y| {
             const cells = screenRow(screen, y);
             const focused = row.line == line;
             if (gutter > 0) {
@@ -48,20 +76,23 @@ pub const Renderer = struct {
                 };
                 const mark = if (row.visual.continuation) "↪" else try std.fmt.allocPrint(frame, "{d}", .{number});
                 const len = if (row.visual.continuation) 1 else mark.len;
-                label(cells[gutter - 1 - len ..][0..len], mark, .{ .bold = focused, .dim = !focused });
+                const role: fie.theme.Role = if (row.visual.continuation) .wrap_indicator else if (focused) .line_number_active else .line_number;
+                label(cells[gutter - 1 - len ..][0..len], mark, styles.role(role));
             }
-            const base: Style = .{ .ul_style = if (focused and underline) self.focused_line else .off };
-            try drawRow(frame, cells[gutter..], &selections, row.visual, options, base);
+            try drawRow(frame, cells[gutter..], &selections, &syntax, row.visual, options, focused and underline);
         }
 
         const bottom = screen.height - 1;
-        if (prompt) |text| drawPrompt(screenRow(screen, bottom), text);
+        if (prompt) |text| drawPrompt(screenRow(screen, bottom), text, styles);
         if (prompt == null or bottom > 0) {
             const cells = screenRow(screen, bottom - @as(usize, @intFromBool(prompt != null)));
-            if (message) |text| {
-                label(cells, text, .{ .bold = true });
+            if (message) |msg| {
+                switch (msg) {
+                    .info => |text| label(cells, text, styles.role(.status_line)),
+                    .err => |text| label(cells, text, styles.role(.error_message)),
+                }
             } else {
-                try drawStatus(frame, cells, view, path, cursor, line);
+                try drawStatus(frame, cells, view, path, cursor, line, styles);
             }
         }
     }
@@ -77,21 +108,31 @@ const Highlight = enum {
     secondary,
     primary,
 
-    fn style(self: Highlight, base: Style) Style {
-        var result = base;
-        switch (self) {
-            .plain => {},
-            .selected => {
-                result.bg = .{ .index = 4 };
-                result.fg = .{ .index = 15 };
-            },
-            .secondary => {
-                result.bg = .{ .index = 6 };
-                result.fg = .{ .index = 0 };
-            },
-            .primary => result.reverse = true,
+    fn style(self: Highlight, base: Style, styles: *const Theme) Style {
+        const role: fie.theme.Role = switch (self) {
+            .plain => return base,
+            .selected => .selection,
+            .secondary => .cursor_secondary,
+            .primary => .cursor,
+        };
+        return theme.overlay(base, styles.role(role));
+    }
+};
+
+/// Both characters and clipped, non-overlapping syntax spans arrive in
+/// ascending byte order. Never restart the scan at a soft wrap.
+const SyntaxScan = struct {
+    styles: *const Theme,
+    spans: []const fie.highlight.Highlight,
+
+    fn at(self: *SyntaxScan, offset: usize) Style {
+        while (self.spans.len > 0) {
+            const span = self.spans[0];
+            if (offset < span.range.start) break;
+            if (offset < span.range.end) return self.styles.highlights.getPtrConst(span.id).*;
+            self.spans = self.spans[1..];
         }
-        return result;
+        return self.styles.role(.text);
     }
 };
 
@@ -131,8 +172,10 @@ const SelectionScan = struct {
     }
 };
 
-fn drawRow(frame: Allocator, cells: []Cell, scan: *SelectionScan, row: fie.layout.VisualRow, options: fie.layout.Options, base: Style) !void {
-    if (base.ul_style != .off) @memset(cells, .{ .style = base });
+fn drawRow(frame: Allocator, cells: []Cell, scan: *SelectionScan, syntax: *SyntaxScan, row: fie.layout.VisualRow, options: fie.layout.Options, focus: bool) !void {
+    const styles = syntax.styles;
+    const decoration = styles.role(.focused_line);
+    if (focus) @memset(cells, .{ .style = theme.overlay(styles.role(.text), decoration) });
     var chars = fie.layout.displayChars(scan.doc, row, options);
     var current = chars.next();
     while (current) |ch| {
@@ -155,7 +198,8 @@ fn drawRow(frame: Allocator, cells: []Cell, scan: *SelectionScan, row: fie.layou
             scan.doc.rope.copyRange(start, joined[bytes.len..]);
             bytes = joined;
         }
-        const style = highlight.style(base);
+        const token = syntax.at(ch.offset);
+        const style = highlight.style(if (focus) theme.overlay(token, decoration) else token, styles);
         if (ch.codepoint == '\t') {
             @memset(cells[ch.column..][0..ch.width], .{ .style = style });
             cells[ch.column].char.grapheme = bytes;
@@ -163,7 +207,7 @@ fn drawRow(frame: Allocator, cells: []Cell, scan: *SelectionScan, row: fie.layou
             cells[ch.column] = .{ .char = .{ .grapheme = bytes, .width = @intCast(@max(1, ch.width)) }, .style = style };
         }
     }
-    if (row.last) cells[row.width].style = scan.at(row.range.end).style(base);
+    if (row.last) cells[row.width].style = scan.at(row.range.end).style(cells[row.width].style, styles);
 }
 
 fn control(cp: u21) bool {
@@ -196,17 +240,17 @@ fn label(cells: []Cell, text: []const u8, style: Style) void {
     }
 }
 
-fn drawStatus(frame: Allocator, cells: []Cell, view: *const View, path: []const u8, cursor: usize, line: usize) !void {
-    const style: Style = .{ .reverse = true };
+fn drawStatus(frame: Allocator, cells: []Cell, view: *const View, path: []const u8, cursor: usize, line: usize, styles: *const Theme) !void {
+    const style = styles.role(.status_line);
     @memset(cells, .{ .style = style });
-    const mode = switch (view.mode) {
-        .normal => "NORMAL",
-        .insert => "INSERT",
-        .select => "SELECT",
+    const mode, const mode_style = switch (view.mode) {
+        .normal => .{ "NORMAL", styles.role(.mode_normal) },
+        .insert => .{ "INSERT", styles.role(.mode_insert) },
+        .select => .{ "SELECT", styles.role(.mode_select) },
     };
     const buf = view.buffer;
     const dirty = if (buf.document.dirty) " [+]" else "";
-    label(cells, mode, style);
+    label(cells, mode, mode_style);
     if (cells.len <= mode.len) return;
     const left = mode.len + 1;
     const column = fie.width.column(&buf.document, cursor, buf.tab_width) catch unreachable;
@@ -219,11 +263,13 @@ fn drawStatus(frame: Allocator, cells: []Cell, view: *const View, path: []const 
     }
     const path_end = @max(left, right -| dirty.len);
     label(cells[left..path_end], path, style);
-    label(cells[path_end..right], dirty, style);
+    label(cells[path_end..right], dirty, styles.role(.modified));
 }
 
-fn drawPrompt(cells: []Cell, text: []const u8) void {
-    label(cells, ":", .{ .bold = true });
+fn drawPrompt(cells: []Cell, text: []const u8, styles: *const Theme) void {
+    const style = styles.role(.command_line);
+    @memset(cells, .{ .style = style });
+    label(cells, ":", style);
     if (cells.len == 1) return;
     var start = text.len;
     var x: usize = 1;
@@ -236,8 +282,94 @@ fn drawPrompt(cells: []Cell, text: []const u8) void {
         start = prev;
         x += w;
     }
-    label(cells[1..x], text[start..], .{});
-    cells[x].style.reverse = true;
+    label(cells[1..x], text[start..], style);
+    cells[x].style = theme.overlay(style, styles.role(.cursor));
+}
+
+test "Zig syntax survives selection, soft wrap, clipping, edits and history" {
+    const gpa = std.testing.allocator;
+    var languages = fie.language.Languages.init(gpa);
+    defer languages.deinit();
+    var buf = try fie.buffer.Buffer.init(gpa, "const s = \"abcdefghijk\";\n// example\n", try languages.grammarFor("a.zig"));
+    defer buf.deinit();
+    var regs = fie.register.Registers.init(gpa);
+    defer regs.deinit();
+    var view = try View.init(&buf, .{ .anchor = 8, .head = 14 }, &fie.keymap.default, &regs);
+    defer view.deinit();
+    var vp = try Viewport.init(&buf, 0, 0);
+    defer vp.deinit();
+    var screen = try vaxis.Screen.init(gpa, .{ .cols = 16, .rows = 4, .x_pixel = 0, .y_pixel = 0 });
+    defer screen.deinit(gpa);
+    var frame = std.heap.ArenaAllocator.init(gpa);
+    defer frame.deinit();
+    var renderer = Renderer.init(&fie.theme.night, .rgb);
+    defer renderer.deinit(gpa);
+    renderer.fit(&vp, &screen, false);
+    try renderer.draw(frame.allocator(), &screen, &view, &vp, "a.zig", null, null);
+    const first = screenRow(&screen, 0)[4..];
+    const second = screenRow(&screen, 1)[4..];
+    const keyword = [3]u8{ 0xbb, 0x9a, 0xf7 };
+    const green = [3]u8{ 0x9e, 0xce, 0x6a };
+    try std.testing.expectEqual(keyword, first[0].style.fg.rgb);
+    try std.testing.expect(first[0].style.bg == .default);
+    // The selected string spans two rows. Its 'c' has the block cursor.
+    for ([_]Cell{ first[11], second[4] }) |cell| {
+        try std.testing.expectEqual(green, cell.style.fg.rgb);
+        try std.testing.expectEqual([3]u8{ 0x33, 0x46, 0x7c }, cell.style.bg.rgb);
+        try std.testing.expect(cell.style.ul_style == .single);
+    }
+    try std.testing.expectEqual([3]u8{ 0xc0, 0xca, 0xf5 }, second[5].style.bg.rgb);
+    try std.testing.expect(second[6].style.bg == .default);
+    try std.testing.expectEqual(green, second[6].style.fg.rgb);
+    for (screenRow(&screen, 3)) |cell| try std.testing.expect(cell.style.bg == .default and !cell.style.reverse);
+
+    buf.setAnchor(vp.anchor, 14);
+    try renderer.draw(frame.allocator(), &screen, &view, &vp, "a.zig", null, null);
+    try std.testing.expectEqualStrings("b", first[4].char.grapheme);
+    try std.testing.expectEqual(green, first[4].style.fg.rgb);
+    try std.testing.expect(screenRow(&screen, 2)[4].style.italic);
+
+    buf.setAnchor(vp.anchor, 0);
+    const agent = try buf.addSelectionSet(.point(0));
+    try buf.edit(agent, .insert("//"));
+    try renderer.draw(frame.allocator(), &screen, &view, &vp, "a.zig", null, null);
+    try std.testing.expect(first[2].style.italic);
+    try buf.undo();
+    try renderer.draw(frame.allocator(), &screen, &view, &vp, "a.zig", null, null);
+    try std.testing.expectEqual(keyword, first[0].style.fg.rgb);
+    try std.testing.expect(!first[0].style.italic);
+    try buf.redo();
+    try renderer.draw(frame.allocator(), &screen, &view, &vp, "a.zig", null, null);
+    try std.testing.expect(first[2].style.italic);
+}
+
+test "plain text, empty space, gutter and status share the chosen background" {
+    const gpa = std.testing.allocator;
+    var buf = try fie.buffer.Buffer.init(gpa, "const", null);
+    defer buf.deinit();
+    var regs = fie.register.Registers.init(gpa);
+    defer regs.deinit();
+    var view = try View.init(&buf, .point(0), &fie.keymap.default, &regs);
+    defer view.deinit();
+    var vp = try Viewport.init(&buf, 0, 0);
+    defer vp.deinit();
+    var screen = try vaxis.Screen.init(gpa, .{ .cols = 40, .rows = 4, .x_pixel = 0, .y_pixel = 0 });
+    defer screen.deinit(gpa);
+    var frame = std.heap.ArenaAllocator.init(gpa);
+    defer frame.deinit();
+    inline for (.{ false, true }) |solid| {
+        const source = comptime fie.theme.tokyoNight(solid);
+        var renderer = Renderer.init(&source, .rgb);
+        defer renderer.deinit(gpa);
+        renderer.fit(&vp, &screen, false);
+        try renderer.draw(frame.allocator(), &screen, &view, &vp, "notes", null, null);
+        const expected: vaxis.Color = if (solid) .{ .rgb = .{ 0x1a, 0x1b, 0x26 } } else .default;
+        for (screen.buf, 0..) |cell, i| {
+            if (i != 4) try std.testing.expectEqual(expected, cell.style.bg);
+        }
+        try std.testing.expectEqual([3]u8{ 0xc0, 0xca, 0xf5 }, screenRow(&screen, 0)[5].style.fg.rgb);
+        try std.testing.expectEqual([3]u8{ 0x7a, 0xa2, 0xf7 }, screenRow(&screen, 3)[0].style.fg.rgb);
+    }
 }
 
 test "hybrid gutter counts document lines in insert mode, even on a continuation" {
@@ -255,20 +387,21 @@ test "hybrid gutter counts document lines in insert mode, even on a continuation
     defer screen.deinit(gpa);
     var frame = std.heap.ArenaAllocator.init(gpa);
     defer frame.deinit();
-    var renderer: Renderer = .{};
+    var renderer = Renderer.init(&fie.theme.night, .rgb);
+    defer renderer.deinit(gpa);
     renderer.fit(&vp, &screen, false);
     try renderer.draw(frame.allocator(), &screen, &view, &vp, "a", null, null);
     for ([_][]const u8{ "2", "1", "3", "↪", "1" }, 0..) |number, row| {
         try std.testing.expectEqualStrings(number, screenRow(&screen, row)[2].char.grapheme);
     }
-    try std.testing.expect(screenRow(&screen, 3)[10].style.reverse);
+    try std.testing.expectEqual(renderer.styles.role(.cursor).bg, screenRow(&screen, 3)[10].style.bg);
     try std.testing.expectEqualStrings("k", screenRow(&screen, 3)[10].char.grapheme);
     try std.testing.expect(screenRow(&screen, 2)[4].style.ul_style == .single);
     try std.testing.expect(screenRow(&screen, 3)[11].style.ul_style == .single);
     try std.testing.expect(screenRow(&screen, 4)[4].style.ul_style == .off);
 
     renderer.numbers = .absolute;
-    renderer.focused_line = .off;
+    renderer.styles.ui.getPtr(.focused_line).ul_style = .off;
     try renderer.draw(frame.allocator(), &screen, &view, &vp, "a", null, null);
     try std.testing.expectEqualStrings("4", screenRow(&screen, 4)[2].char.grapheme);
     try std.testing.expect(screenRow(&screen, 2)[4].style.ul_style == .off);
@@ -296,12 +429,13 @@ test "wide and tab cursors, marks, selection styling and control bytes" {
     defer screen.deinit(gpa);
     var frame = std.heap.ArenaAllocator.init(gpa);
     defer frame.deinit();
-    const renderer: Renderer = .{};
+    var renderer = Renderer.init(&fie.theme.night, .rgb);
+    defer renderer.deinit(gpa);
     renderer.fit(&vp, &screen, false);
     try renderer.draw(frame.allocator(), &screen, &view, &vp, "\x1b[2J", null, null);
     const cells = screenRow(&screen, 0)[4..];
     for (cells[0..4]) |cell| try std.testing.expect(cell.style.bg != .default);
-    try std.testing.expect(cells[4].style.reverse);
+    try std.testing.expectEqual(renderer.styles.role(.cursor).bg, cells[4].style.bg);
     try std.testing.expectEqual(2, cells[4].char.width);
     try std.testing.expectEqualStrings("e\u{301}", cells[6].char.grapheme);
     try std.testing.expectEqualStrings("?", cells[7].char.grapheme);
@@ -311,7 +445,7 @@ test "wide and tab cursors, marks, selection styling and control bytes" {
     try view.handle(.char('l'), .{});
     try renderer.draw(frame.allocator(), &screen, &view, &vp, "file", null, null);
     try std.testing.expect(cells[4].style.bg != .default);
-    try std.testing.expect(cells[6].style.reverse);
+    try std.testing.expectEqual(renderer.styles.role(.cursor).bg, cells[6].style.bg);
     try std.testing.expect(cells[6].style.ul_style == .off);
 }
 
@@ -327,7 +461,8 @@ test "small screens preserve the last text column and allow a zero-height viewpo
     defer vp.deinit();
     var frame = std.heap.ArenaAllocator.init(gpa);
     defer frame.deinit();
-    const renderer: Renderer = .{};
+    var renderer = Renderer.init(&fie.theme.night, .rgb);
+    defer renderer.deinit(gpa);
     for (0..5) |size| {
         var screen = try vaxis.Screen.init(gpa, .{ .cols = @intCast(size), .rows = @intCast(size), .x_pixel = 0, .y_pixel = 0 });
         defer screen.deinit(gpa);
@@ -335,7 +470,7 @@ test "small screens preserve the last text column and allow a zero-height viewpo
         vp.revealCursor(&view);
         try renderer.draw(frame.allocator(), &screen, &view, &vp, "file", null, null);
         try std.testing.expectEqual(size, vp.width);
-        if (size >= 3) try std.testing.expect(screenRow(&screen, 0)[2].style.reverse);
+        if (size >= 3) try std.testing.expectEqual(renderer.styles.role(.cursor).bg, screenRow(&screen, 0)[2].style.bg);
         renderer.fit(&vp, &screen, true);
         try renderer.draw(frame.allocator(), &screen, &view, &vp, "file", null, "wq");
         if (size > 0) try std.testing.expectEqualStrings(":", screenRow(&screen, size - 1)[0].char.grapheme);

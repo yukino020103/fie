@@ -1,6 +1,7 @@
 pub const rope = @import("rope.zig");
 pub const document = @import("document.zig");
 pub const highlight = @import("highlight.zig");
+pub const theme = @import("theme.zig");
 pub const syntax = @import("syntax.zig");
 pub const selection = @import("selection.zig");
 pub const transform = @import("transform.zig");
@@ -23,6 +24,7 @@ test {
     _ = rope;
     _ = document;
     _ = highlight;
+    _ = theme;
     _ = syntax;
     _ = selection;
     _ = transform;

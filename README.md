@@ -174,6 +174,29 @@ The ids and tests live in [src/highlight.zig](src/highlight.zig).
 - **A `Highlight` is a byte range with one id.** The range is a
   `document.Range`.
 
+## Theme and syntax colors
+
+The [built-in theme](src/theme.zig) uses the
+[Tokyo Night Night palette](https://github.com/folke/tokyonight.nvim).
+The TUI keeps the terminal background behind text, empty space, the gutter,
+the command prompt and the status line. Set transparency or a background
+image in the terminal itself. The mode uses bold colored text, not a badge.
+The solid variant `tokyoNight(true)` supplies `#1a1b26` as the base
+background when constructing a theme in code.
+
+- **Syntax colors follow highlight names.** The nearest defined dotted
+  ancestor supplies the entire style when a name has none. Unspecified
+  colors fall back to the text style, then to the frontend default.
+  The [renderer](src/tui/renderer.zig) queries the visible byte range once
+  per frame for a buffer with syntax, including partially visible tokens.
+- **Decorations layer over syntax.** The focused-line underline leaves
+  token colors intact. A selection changes the background, preserving
+  syntax colors where distinguishable. Block cursors take precedence.
+- **Terminal colors** are [converted at startup](src/tui/theme.zig).
+  Use RGB when detected, otherwise the 256-color palette for a `256color`
+  terminal or the basic 16 colors. Set `NO_COLOR=1` to use attributes
+  instead of colors for selection and cursor visibility.
+
 ## Current syntax behavior
 
 The implementation and tests live together in [src/syntax.zig](src/syntax.zig).

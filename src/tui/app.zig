@@ -2,6 +2,8 @@ const std = @import("std");
 const fie = @import("fie");
 const terminal = @import("terminal.zig");
 const Renderer = @import("renderer.zig").Renderer;
+const Message = @import("renderer.zig").Message;
+const Depth = @import("theme.zig").Depth;
 const Key = fie.key.Key;
 
 pub fn run(process: std.process.Init, path: []const u8) !void {
@@ -19,15 +21,17 @@ pub fn run(process: std.process.Init, path: []const u8) !void {
     try term.init(process);
     defer term.deinit();
 
-    const renderer: Renderer = .{};
+    const depth = Depth.detect(&term.vx.caps, process.environ_map.get("TERM") orelse "");
+    var renderer = Renderer.init(&fie.theme.night, depth);
+    defer renderer.deinit(process.gpa);
     while (true) {
         const event = try term.nextEvent();
         const quit = app.dispatch(event, viewport.width) catch |err| failed: {
-            app.message = switch (err) {
+            app.message = .{ .err = switch (err) {
                 error.UnsavedChanges => "Unsaved changes. Use :w to save or :q! to discard.",
                 error.UnknownCommand => "Unknown command. Use :w, :q, :wq or :q!",
                 else => @errorName(err),
-            };
+            } };
             break :failed false;
         };
         // The viewport must release its anchor before the editor frees the buffer.
@@ -48,7 +52,7 @@ const App = struct {
     id: fie.editor.ViewId,
     prompting: bool = false,
     command: std.ArrayList(u8) = .empty,
-    message: ?[]const u8 = null,
+    message: ?Message = null,
 
     fn deinit(self: *App) void {
         self.command.deinit(self.editor.gpa);
@@ -116,7 +120,7 @@ const App = struct {
                 }
                 if (std.mem.eql(u8, cmd, "w") or std.mem.eql(u8, cmd, "wq")) {
                     try self.editor.save(self.id);
-                    self.message = "Written";
+                    self.message = .{ .info = "Written" };
                     return cmd.len == 2;
                 }
                 return error.UnknownCommand;
