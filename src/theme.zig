@@ -31,6 +31,7 @@ pub const Role = enum {
     line_number_active,
     wrap_indicator,
     focused_line,
+    search_match,
     selection,
     cursor,
     cursor_secondary,
@@ -66,7 +67,7 @@ pub const Theme = struct {
         }
         for (std.enums.values(Role)) |role| switch (role) {
             // Decorations leave unspecified colors on the underlying glyph.
-            .focused_line, .selection, .cursor, .cursor_secondary => {},
+            .focused_line, .search_match, .selection, .cursor, .cursor_secondary => {},
             else => theme.ui.set(role, ui.get(role).withDefaults(text)),
         };
         return theme;
@@ -94,6 +95,7 @@ pub fn tokyoNight(comptime solid_background: bool) Theme {
         .line_number_active = .{ .fg = orange, .bold = true },
         .wrap_indicator = .{ .fg = muted },
         .focused_line = .{ .underline = .single },
+        .search_match = .{ .fg = rgb(0xffe5a3), .bg = rgb(0x584522) },
         .selection = .{ .bg = rgb(0x33467c) },
         .cursor = .{ .fg = bg, .bg = fg },
         .cursor_secondary = .{ .fg = bg, .bg = cyan },

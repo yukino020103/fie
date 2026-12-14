@@ -30,9 +30,9 @@ A missing file starts empty and is created on the first write.
 - Press `i` to insert, `Esc` for normal mode, `v` to select. Move with
   `h`/`j`/`k`/`l` or the arrows. See [view behavior](#current-view-behavior)
   for logical and visual movement. `u` undoes and `U` redoes.
-- `*` [searches for the primary selection](#literal-search), `n` repeats
-  and `N` reverses once. For example, `v2l*` finds the next occurrence of
-  three characters, and `3n` moves three matches further.
+- `/` [searches forward](#literal-search), `?` backward. Type a literal,
+  then press Enter to select the match or Esc to cancel. `*` searches
+  for the primary selection, `n` repeats and `N` reverses once.
 - In normal or select mode, `:` opens the command prompt. `Enter` runs
   the command and `Esc` cancels. See [line editing](#line-editing) for
   movement and deletion keys. `:w`
@@ -55,7 +55,7 @@ A missing file starts empty and is created on the first write.
 
 ## Line editing
 
-The [command prompt](src/tui/prompt.zig) and insert mode share these
+The [command and search prompts](src/tui/prompt.zig) and insert mode share these
 [default bindings](src/keymap.zig). In a document, line boundaries are
 logical, not soft wraps. In the prompt, Home and End address the whole
 input. Pasting inserts at the cursor without running commands.
@@ -199,6 +199,21 @@ rope leaf boundaries. Searches borrow chunks without copying the document
 or allocating. Matching takes linear byte comparisons plus one rope lookup
 per visited chunk.
 
+- **`/` and `?` preview matches as you type** in normal and select modes.
+  [Each preview](src/tui/search.zig) starts from the committed selections.
+  `3/foo` previews the third following `foo`. In select mode the preview
+  extends each selection through its match. In insert mode both keys
+  type their characters.
+- **Enter confirms; Esc or `Ctrl-[` cancels.** Cancellation restores the
+  original scroll anchor, selections and highlighting without changing
+  the remembered search. With no match, the original view returns and
+  Enter leaves the prompt open for corrections. Enter on an empty prompt
+  repeats the previous literal in the requested direction, or closes
+  silently if there is no previous search.
+- **Visible matches stay highlighted** after confirmation. Esc in normal
+  mode hides them without forgetting the pattern. `n`, `N` and `*` show
+  them again. The renderer streams overlapping occurrences including
+  those crossing the screen edges. Selections and cursors take priority.
 - **`*` remembers the primary selection literally and jumps forward.** A
   single character stays a single character. The editor shares the pattern
   between views, independently of registers. An empty selection or a
@@ -212,8 +227,8 @@ per visited chunk.
   selections, the block cursor. Each selection searches independently.
   Results are sorted and merged like other [motions](#current-selection-behavior).
   Searching doesn't edit text or add undo steps.
-- **Search wraps at either end of the file** and reports the wrap in the
-  status line. A full cycle counts the matches so even very large counts
+- **Search wraps at either end of the file** and reports the wrap on the
+  bottom row. A full cycle counts the matches so even very large counts
   need at most one more pass per selection. With no match, the selections
   stay unchanged.
 

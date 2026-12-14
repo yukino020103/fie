@@ -211,6 +211,8 @@ const insert_line_keys = blk: {
 /// In insert mode, characters the table doesn't bind are typed.
 pub const default: Keymap = .{
     .normal = motions(false) ++ inserts(false) ++ shared ++ &[_]Binding{
+        bind(escape, &.{.{ .view = .dismiss_matches }}),
+        bind(.ctrlChar('['), &.{.{ .view = .dismiss_matches }}),
         bind(.char('d'), &.{ yank, edit(.delete) }),
         bind(.altChar('d'), &.{edit(.delete)}),
         bind(.char('y'), &.{yank}),

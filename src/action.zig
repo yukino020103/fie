@@ -48,6 +48,7 @@ pub const BufferAction = union(enum) {
 };
 
 pub const ViewAction = union(enum) {
+    dismiss_matches,
     enter_mode: Mode,
     /// In insert mode, end the undo step and start another.
     checkpoint,

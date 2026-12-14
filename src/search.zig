@@ -28,7 +28,11 @@ pub const Search = struct {
     pub fn remember(self: *Search, doc: *const Document, range: Range, direction: Direction) !void {
         const text = try doc.slice(range, self.gpa);
         errdefer self.gpa.free(text);
-        const literal = try Literal.fromOwned(self.gpa, text);
+        self.adopt(try Literal.fromOwned(self.gpa, text), direction);
+    }
+
+    /// Take ownership of a pattern compiled with this search's allocator.
+    pub fn adopt(self: *Search, literal: Literal, direction: Direction) void {
         if (self.literal) |*old| old.deinit(self.gpa);
         self.literal = literal;
         self.direction = direction;
@@ -71,10 +75,21 @@ pub const Literal = struct {
     /// First or last match wholly in `range`. Bounds are bytes; a valid
     /// UTF-8 pattern can only match at code-point boundaries in a Document.
     pub fn find(self: *const Literal, doc: *const Document, range: Range, direction: Direction) error{InvalidRange}!?Range {
+        var iter = try self.matches(doc, range, direction);
+        return iter.next();
+    }
+
+    /// All occurrences wholly inside the range, including overlaps. Borrows
+    /// the literal and the document; any edit invalidates the iterator.
+    pub fn matches(self: *const Literal, doc: *const Document, range: Range, direction: Direction) error{InvalidRange}!Matches {
         if (range.start > range.end or range.end > doc.len()) return error.InvalidRange;
-        var count: usize = 1;
-        return switch (direction) {
-            inline else => |dir| self.scan(doc, range, dir, &count),
+        const size = range.end - range.start;
+        return .{
+            .literal = self,
+            .doc = doc,
+            .direction = direction,
+            .at = if (direction == .forward) range.start else range.end,
+            .remaining = if (size < self.text.len) 0 else size,
         };
     }
 
@@ -95,46 +110,71 @@ pub const Literal = struct {
         var remaining = count;
         var wrapped = false;
         while (true) {
-            switch (direction) {
-                inline else => |dir| {
-                    if (self.scan(doc, first, dir, &remaining)) |range| return .{ .range = range, .wrapped = wrapped };
-                    wrapped = true;
-                    if (self.scan(doc, second, dir, &remaining)) |range| return .{ .range = range, .wrapped = true };
-                },
+            for ([_]Range{ first, second }) |part| {
+                var iter = self.matches(doc, part, direction) catch unreachable;
+                while (iter.next()) |range| {
+                    remaining -= 1;
+                    if (remaining == 0) return .{ .range = range, .wrapped = wrapped };
+                }
+                wrapped = true;
             }
             // One complete cycle tells us how many matches exist. Even a
             // saturated key count needs at most one more pass.
-            const matches = count - remaining;
-            if (matches == 0) return null;
-            remaining = (remaining - 1) % matches + 1;
+            const cycle = count - remaining;
+            if (cycle == 0) return null;
+            remaining = (remaining - 1) % cycle + 1;
         }
     }
+};
 
-    fn scan(self: *const Literal, doc: *const Document, range: Range, comptime dir: Direction, count: *usize) ?Range {
-        const len = self.text.len;
-        if (range.end - range.start < len) return null;
-        const table = if (dir == .forward) self.prefixes[0..len] else self.prefixes[len..];
-        var at = if (dir == .forward) range.start else range.end;
-        var remaining = range.end - range.start;
-        var matched: usize = 0;
-        while (remaining > 0) {
-            const chunk = if (dir == .forward) doc.rope.chunkAt(at) else doc.rope.chunkBefore(at);
-            const n = @min(chunk.len, remaining);
+pub const Matches = struct {
+    literal: *const Literal,
+    doc: *const Document,
+    direction: Direction,
+    at: usize,
+    remaining: usize,
+    chunk: []const u8 = "",
+    matched: usize = 0,
+
+    pub fn next(self: *Matches) ?Range {
+        return switch (self.direction) {
+            inline else => |dir| self.scan(dir),
+        };
+    }
+
+    fn scan(self: *Matches, comptime dir: Direction) ?Range {
+        const text = self.literal.text;
+        const tables = self.literal.prefixes;
+        const table = if (dir == .forward) tables[0..text.len] else tables[text.len..];
+        while (self.remaining != 0) {
+            if (self.chunk.len == 0) self.chunk = if (dir == .forward)
+                self.doc.rope.chunkAt(self.at)
+            else
+                self.doc.rope.chunkBefore(self.at);
+            const n = @min(self.remaining, self.chunk.len);
             for (0..n) |i| {
-                matched = advance(dir, self.text, table, matched, byte(dir, chunk, i));
-                if (matched == len) {
-                    count.* -= 1;
-                    if (count.* == 0) {
-                        const start = if (dir == .forward) at + i + 1 - len else at - i - 1;
-                        return .{ .start = start, .end = start + len };
-                    }
-                    matched = table[len - 1];
+                self.matched = advance(dir, text, table, self.matched, byte(dir, self.chunk, i));
+                if (self.matched == text.len) {
+                    self.consume(dir, i + 1);
+                    self.matched = table[text.len - 1];
+                    const start = if (dir == .forward) self.at - text.len else self.at;
+                    return .{ .start = start, .end = start + text.len };
                 }
             }
-            remaining -= n;
-            at = if (dir == .forward) at + n else at - n;
+            self.consume(dir, n);
         }
         return null;
+    }
+
+    fn consume(self: *Matches, comptime dir: Direction, n: usize) void {
+        self.remaining -= n;
+        if (dir == .forward) {
+            self.at += n;
+            self.chunk = self.chunk[n..];
+        } else {
+            self.at -= n;
+            self.chunk = self.chunk[0 .. self.chunk.len - n];
+        }
     }
 };
 

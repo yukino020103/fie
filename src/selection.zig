@@ -426,6 +426,14 @@ pub const Selections = struct {
         self.* = undefined;
     }
 
+    /// Reuse storage for an independent copy of the current selections.
+    pub fn copyFrom(self: *Selections, gpa: Allocator, source: *const Selections) Allocator.Error!void {
+        try self.items.ensureTotalCapacity(gpa, source.items.items.len);
+        self.items.clearRetainingCapacity();
+        self.items.appendSliceAssumeCapacity(source.items.items);
+        self.primary = source.primary;
+    }
+
     /// Add `selection` as the primary, merged with any selection it overlaps
     /// or touches by the rules above.
     pub fn add(self: *Selections, gpa: Allocator, doc: *const Document, selection: Selection) Allocator.Error!void {

@@ -33,6 +33,8 @@ pub const View = struct {
     /// Shared with other views.
     registers: *Registers,
     search_state: *search.Search,
+    /// Hiding highlights does not discard the editor's shared pattern.
+    show_matches: bool = false,
     /// Direction of a wrap during the most recent key, for status feedback.
     wrapped: ?search.Direction = null,
     mode: Mode = .normal,
@@ -171,6 +173,7 @@ pub const View = struct {
                 else => selection_transform,
             }, context.text_width),
             .view => |view_action| switch (view_action) {
+                .dismiss_matches => self.show_matches = false,
                 .enter_mode => |mode| self.enterMode(mode),
                 .checkpoint => if (self.mode == .insert) {
                     self.buffer.endStep(self.selections);
@@ -194,6 +197,7 @@ pub const View = struct {
                 const extend = self.mode == .select and request != .selection;
                 if (try self.buffer.selectMatches(self.selections, literal, direction, times, extend))
                     self.wrapped = direction;
+                self.show_matches = true;
             },
             .registers => |register_action| {
                 const name = self.register orelse Registers.default;

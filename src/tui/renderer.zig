@@ -13,6 +13,28 @@ const Prompt = input.Prompt;
 
 pub const Message = union(enum) { info: []const u8, err: []const u8 };
 
+pub const Overlay = struct {
+    prompt: ?*const Prompt = null,
+    search: ?*const @import("search.zig").Session = null,
+
+    fn selections(self: Overlay, view: *const View) *const fie.selection.Selections {
+        if (self.search) |session| {
+            if (session.result == .found) return &session.preview;
+        }
+        return view.selectionSet();
+    }
+
+    fn pattern(self: Overlay, view: *const View) ?*const fie.search.Literal {
+        if (self.search) |session| switch (session.result) {
+            .found => return &session.candidate.?,
+            .missing => return null,
+            .empty => {},
+        };
+        if (view.show_matches) return &view.search_state.literal.?;
+        return null;
+    }
+};
+
 pub const LineNumbers = enum { none, absolute, relative, hybrid };
 
 pub const Renderer = struct {
@@ -41,12 +63,12 @@ pub const Renderer = struct {
 
     /// Keep frame storage and document bytes alive while reusing these
     /// cells for bottom-row-only updates.
-    pub fn draw(self: *Renderer, frame: Allocator, screen: *vaxis.Screen, view: *const View, viewport: *const Viewport, path: []const u8, message: ?Message, prompt: ?*const Prompt) !void {
+    pub fn draw(self: *Renderer, frame: Allocator, screen: *vaxis.Screen, view: *const View, viewport: *const Viewport, path: []const u8, message: ?Message, overlay: Overlay) !void {
         if (screen.height == 0 or screen.width == 0) return;
         const styles = &self.styles;
         @memset(screen.buf, .{ .style = styles.role(.text) });
         const doc = &view.buffer.document;
-        const set = view.selectionSet();
+        const set = overlay.selections(view);
         const cursor = set.items.items[set.primary].cursor(doc);
         const line = (doc.offsetToPoint(cursor) catch unreachable).row;
         const underline = view.mode != .select and set.items.items.len == 1;
@@ -67,7 +89,20 @@ pub const Renderer = struct {
             }, &self.spans);
         }
         var syntax: SyntaxScan = .{ .styles = styles, .spans = self.spans.items };
-        var selections = SelectionScan.init(view);
+        var selections: SelectionScan = .{ .doc = doc, .set = set };
+        if (rows.len != 0) {
+            if (overlay.pattern(view)) |literal| {
+                // An occurrence can start before the first visible byte or
+                // end beyond the last. Include a visible LF on a final row.
+                const last = rows[rows.len - 1].visual;
+                const end = last.range.end + @as(usize, @intFromBool(last.last and last.range.end < doc.len()));
+                const extra = literal.text.len - 1;
+                selections.matches = literal.matches(doc, .{
+                    .start = rows[0].visual.range.start -| extra,
+                    .end = @min(doc.len(), end +| extra),
+                }, .forward) catch unreachable;
+            }
+        }
         for (rows, 0..) |row, y| {
             const cells = screenRow(screen, y);
             const focused = row.line == line;
@@ -88,9 +123,9 @@ pub const Renderer = struct {
         }
 
         if (screen.height >= 2) {
-            try drawStatus(frame, screenRow(screen, viewport.height), view, path, cursor, line, styles);
+            try drawStatus(frame, screenRow(screen, viewport.height), view, path, cursor, line, set.items.items.len, styles);
         }
-        self.drawBottom(screen, message, prompt);
+        self.drawBottom(screen, message, overlay.prompt);
     }
 
     pub fn drawBottom(self: *const Renderer, screen: *vaxis.Screen, message: ?Message, prompt: ?*const Prompt) void {
@@ -100,7 +135,22 @@ pub const Renderer = struct {
         const styles = &self.styles;
         @memset(cells, .{ .style = styles.role(.command_line) });
         if (prompt) |p| {
-            drawPrompt(cells, p, styles);
+            var available = cells.len;
+            if (message) |msg| {
+                const text = switch (msg) {
+                    .info, .err => |text| text,
+                };
+                // Search feedback is ASCII. Prefer an editable prompt on
+                // narrow screens; abbreviate the feedback before hiding it.
+                const short: []const u8 = if (msg == .err) "No match" else "Wrapped";
+                const feedback = if (text.len + 8 <= available) text else short;
+                if (feedback.len + 4 <= available) {
+                    available -= feedback.len;
+                    label(cells[available..], feedback, styles.role(if (msg == .err) .error_message else .status_line));
+                    available -= 1;
+                }
+            }
+            drawPrompt(cells[0..available], p, styles);
         } else if (message) |msg| switch (msg) {
             .info => |text| label(cells, text, styles.role(.status_line)),
             .err => |text| label(cells, text, styles.role(.error_message)),
@@ -114,6 +164,7 @@ fn screenRow(screen: *vaxis.Screen, row: usize) []Cell {
 
 const Highlight = enum {
     plain,
+    search_match,
     selected,
     secondary,
     primary,
@@ -121,6 +172,7 @@ const Highlight = enum {
     fn style(self: Highlight, base: Style, styles: *const Theme) Style {
         const role: fie.theme.Role = switch (self) {
             .plain => return base,
+            .search_match => .search_match,
             .selected => .selection,
             .secondary => .cursor_secondary,
             .primary => .cursor,
@@ -153,11 +205,27 @@ const SelectionScan = struct {
     index: usize = 0,
     cursor: ?usize = null,
 
-    fn init(view: *const View) SelectionScan {
-        return .{ .doc = &view.buffer.document, .set = view.selectionSet() };
-    }
+    matches: ?fie.search.Matches = null,
+    occurrence: ?fie.document.Range = null,
 
     fn at(self: *SelectionScan, offset: usize) Highlight {
+        const selected = self.selectionAt(offset);
+        if (selected != .plain) return selected;
+        if (self.matches) |*matches| {
+            // The first occurrence ending after this byte determines
+            // coverage, even for overlapping occurrences.
+            while (self.occurrence == null or self.occurrence.?.end <= offset) {
+                self.occurrence = matches.next() orelse {
+                    self.matches = null;
+                    return .plain;
+                };
+            }
+            if (self.occurrence.?.start <= offset) return .search_match;
+        }
+        return .plain;
+    }
+
+    fn selectionAt(self: *SelectionScan, offset: usize) Highlight {
         const items = self.set.items.items;
         var high = items.len;
         // Find the first selection ending after offset, including an empty EOF cursor.
@@ -250,7 +318,7 @@ fn label(cells: []Cell, text: []const u8, style: Style) void {
     }
 }
 
-fn drawStatus(frame: Allocator, cells: []Cell, view: *const View, path: []const u8, cursor: usize, line: usize, styles: *const Theme) !void {
+fn drawStatus(frame: Allocator, cells: []Cell, view: *const View, path: []const u8, cursor: usize, line: usize, selection_count: usize, styles: *const Theme) !void {
     const style = styles.role(.status_line);
     @memset(cells, .{ .style = style });
     const mode, const mode_style = switch (view.mode) {
@@ -264,7 +332,7 @@ fn drawStatus(frame: Allocator, cells: []Cell, view: *const View, path: []const 
     if (cells.len <= mode.len) return;
     const left = mode.len + 1;
     const column = fie.width.column(&buf.document, cursor, buf.tab_width) catch unreachable;
-    const info = try std.fmt.allocPrint(frame, "{d} sel  {d}:{d}  {s}", .{ view.selectionSet().items.items.len, line + 1, column + 1, if (buf.line_ending == .lf) "LF" else "CRLF" });
+    const info = try std.fmt.allocPrint(frame, "{d} sel  {d}:{d}  {s}", .{ selection_count, line + 1, column + 1, if (buf.line_ending == .lf) "LF" else "CRLF" });
     var right = cells.len;
     if (left + dirty.len + info.len + 2 <= right) {
         right -= info.len;
@@ -341,7 +409,7 @@ test "Zig syntax survives selection, soft wrap, clipping, edits and history" {
     var renderer = Renderer.init(&fie.theme.night, .rgb);
     defer renderer.deinit(gpa);
     renderer.fit(&vp, &screen);
-    try renderer.draw(frame.allocator(), &screen, &view, &vp, "a.zig", null, null);
+    try renderer.draw(frame.allocator(), &screen, &view, &vp, "a.zig", null, .{});
     const first = screenRow(&screen, 0)[4..];
     const second = screenRow(&screen, 1)[4..];
     const keyword = [3]u8{ 0xbb, 0x9a, 0xf7 };
@@ -374,7 +442,7 @@ test "Zig syntax survives selection, soft wrap, clipping, edits and history" {
     try std.testing.expectEqualStrings(" ", bottom[0].char.grapheme);
 
     buf.setAnchor(vp.anchor, 14);
-    try renderer.draw(frame.allocator(), &screen, &view, &vp, "a.zig", null, null);
+    try renderer.draw(frame.allocator(), &screen, &view, &vp, "a.zig", null, .{});
     try std.testing.expectEqualStrings("b", first[4].char.grapheme);
     try std.testing.expectEqual(green, first[4].style.fg.rgb);
     try std.testing.expect(screenRow(&screen, 2)[4].style.italic);
@@ -382,14 +450,14 @@ test "Zig syntax survives selection, soft wrap, clipping, edits and history" {
     buf.setAnchor(vp.anchor, 0);
     const agent = try buf.addSelectionSet(.point(0));
     try buf.edit(agent, .insert("//"));
-    try renderer.draw(frame.allocator(), &screen, &view, &vp, "a.zig", null, null);
+    try renderer.draw(frame.allocator(), &screen, &view, &vp, "a.zig", null, .{});
     try std.testing.expect(first[2].style.italic);
     try buf.undo();
-    try renderer.draw(frame.allocator(), &screen, &view, &vp, "a.zig", null, null);
+    try renderer.draw(frame.allocator(), &screen, &view, &vp, "a.zig", null, .{});
     try std.testing.expectEqual(keyword, first[0].style.fg.rgb);
     try std.testing.expect(!first[0].style.italic);
     try buf.redo();
-    try renderer.draw(frame.allocator(), &screen, &view, &vp, "a.zig", null, null);
+    try renderer.draw(frame.allocator(), &screen, &view, &vp, "a.zig", null, .{});
     try std.testing.expect(first[2].style.italic);
 }
 
@@ -414,7 +482,7 @@ test "plain text, empty space, gutter and status share the chosen background" {
         var renderer = Renderer.init(&source, .rgb);
         defer renderer.deinit(gpa);
         renderer.fit(&vp, &screen);
-        try renderer.draw(frame.allocator(), &screen, &view, &vp, "notes", null, null);
+        try renderer.draw(frame.allocator(), &screen, &view, &vp, "notes", null, .{});
         const expected: vaxis.Color = if (solid) .{ .rgb = .{ 0x1a, 0x1b, 0x26 } } else .default;
         for (screen.buf, 0..) |cell, i| {
             if (i != 4) try std.testing.expectEqual(expected, cell.style.bg);
@@ -422,6 +490,50 @@ test "plain text, empty space, gutter and status share the chosen background" {
         try std.testing.expectEqual([3]u8{ 0xc0, 0xca, 0xf5 }, screenRow(&screen, 0)[5].style.fg.rgb);
         try std.testing.expectEqual([3]u8{ 0x7a, 0xa2, 0xf7 }, screenRow(&screen, 2)[0].style.fg.rgb);
     }
+}
+
+test "search paints overlapping matches crossing both viewport edges without covering selections" {
+    const gpa = std.testing.allocator;
+    // With eight text columns row two is [8,12). 'aba' starts at
+    // 6, 8 and 10, so both outside edges overlap the visible row.
+    var buf = try fie.buffer.Buffer.init(gpa, "xxxxxxabababa!", null);
+    defer buf.deinit();
+    var regs = fie.register.Registers.init(gpa);
+    defer regs.deinit();
+    var state: fie.search.Search = .{ .gpa = gpa };
+    defer state.deinit();
+    var view = try View.init(&buf, .{ .anchor = 6, .head = 9 }, &fie.keymap.default, &regs, &state);
+    defer view.deinit();
+    var vp = try Viewport.init(&buf, 0, 0);
+    defer vp.deinit();
+    var screen = try vaxis.Screen.init(gpa, .{ .cols = 12, .rows = 3, .x_pixel = 0, .y_pixel = 0 });
+    defer screen.deinit(gpa);
+    var frame = std.heap.ArenaAllocator.init(gpa);
+    defer frame.deinit();
+    var renderer = Renderer.init(&fie.theme.night, .rgb);
+    defer renderer.deinit(gpa);
+    renderer.fit(&vp, &screen);
+    buf.setAnchor(vp.anchor, 8);
+    try view.handle(.char('*'), .{});
+    try renderer.draw(frame.allocator(), &screen, &view, &vp, "a", null, .{});
+    const row = screenRow(&screen, 0)[8..];
+    try std.testing.expectEqual(renderer.styles.role(.selection).bg, row[0].style.bg);
+    try std.testing.expectEqual(renderer.styles.role(.cursor).bg, row[2].style.bg);
+    try std.testing.expectEqual(renderer.styles.role(.search_match).bg, row[3].style.bg);
+    try view.handle(.char('g'), .{});
+    try view.handle(.char('g'), .{});
+    // A longer pattern starts outside the screen and includes the first
+    // two visible characters, with no complete occurrence on screen.
+    try state.remember(&buf.document, .{ .start = 5, .end = 10 }, .forward);
+    try renderer.draw(frame.allocator(), &screen, &view, &vp, "a", null, .{});
+    try std.testing.expectEqual(renderer.styles.role(.search_match).bg, row[0].style.bg);
+    try std.testing.expectEqual(renderer.styles.role(.search_match).bg, row[1].style.bg);
+    try std.testing.expect(row[2].style.bg == .default);
+    try view.handle(.{ .code = .escape }, .{});
+    try renderer.draw(frame.allocator(), &screen, &view, &vp, "a", null, .{});
+    try std.testing.expect(row[0].style.bg == .default);
+    try view.handle(.char('n'), .{});
+    try std.testing.expect(view.show_matches);
 }
 
 test "hybrid gutter counts document lines in insert mode, even on a continuation" {
@@ -444,7 +556,7 @@ test "hybrid gutter counts document lines in insert mode, even on a continuation
     var renderer = Renderer.init(&fie.theme.night, .rgb);
     defer renderer.deinit(gpa);
     renderer.fit(&vp, &screen);
-    try renderer.draw(frame.allocator(), &screen, &view, &vp, "a", null, null);
+    try renderer.draw(frame.allocator(), &screen, &view, &vp, "a", null, .{});
     for ([_][]const u8{ "2", "1", "3", "↪", "1" }, 0..) |number, row| {
         try std.testing.expectEqualStrings(number, screenRow(&screen, row)[2].char.grapheme);
     }
@@ -456,15 +568,15 @@ test "hybrid gutter counts document lines in insert mode, even on a continuation
 
     renderer.numbers = .absolute;
     renderer.styles.ui.getPtr(.focused_line).ul_style = .off;
-    try renderer.draw(frame.allocator(), &screen, &view, &vp, "a", null, null);
+    try renderer.draw(frame.allocator(), &screen, &view, &vp, "a", null, .{});
     try std.testing.expectEqualStrings("4", screenRow(&screen, 4)[2].char.grapheme);
     try std.testing.expect(screenRow(&screen, 2)[4].style.ul_style == .off);
     renderer.numbers = .relative;
-    try renderer.draw(frame.allocator(), &screen, &view, &vp, "a", null, null);
+    try renderer.draw(frame.allocator(), &screen, &view, &vp, "a", null, .{});
     try std.testing.expectEqualStrings("0", screenRow(&screen, 2)[2].char.grapheme);
     renderer.numbers = .none;
     renderer.fit(&vp, &screen);
-    try renderer.draw(frame.allocator(), &screen, &view, &vp, "a", null, null);
+    try renderer.draw(frame.allocator(), &screen, &view, &vp, "a", null, .{});
     try std.testing.expectEqualStrings("o", screenRow(&screen, 0)[0].char.grapheme);
 }
 
@@ -488,7 +600,7 @@ test "wide and tab cursors, marks, selection styling and control bytes" {
     var renderer = Renderer.init(&fie.theme.night, .rgb);
     defer renderer.deinit(gpa);
     renderer.fit(&vp, &screen);
-    try renderer.draw(frame.allocator(), &screen, &view, &vp, "\x1b[2J", null, null);
+    try renderer.draw(frame.allocator(), &screen, &view, &vp, "\x1b[2J", null, .{});
     const cells = screenRow(&screen, 0)[4..];
     for (cells[0..4]) |cell| try std.testing.expect(cell.style.bg != .default);
     try std.testing.expectEqual(renderer.styles.role(.cursor).bg, cells[4].style.bg);
@@ -499,7 +611,7 @@ test "wide and tab cursors, marks, selection styling and control bytes" {
     try std.testing.expectEqualStrings("?", screenRow(&screen, 2)[7].char.grapheme);
     try view.handle(.char('v'), .{});
     try view.handle(.char('l'), .{});
-    try renderer.draw(frame.allocator(), &screen, &view, &vp, "file", null, null);
+    try renderer.draw(frame.allocator(), &screen, &view, &vp, "file", null, .{});
     try std.testing.expect(cells[4].style.bg != .default);
     try std.testing.expectEqual(renderer.styles.role(.cursor).bg, cells[6].style.bg);
     try std.testing.expect(cells[6].style.ul_style == .off);
@@ -526,13 +638,13 @@ test "small screens prioritize a text row and the active prompt over status" {
         defer screen.deinit(gpa);
         renderer.fit(&vp, &screen);
         vp.revealCursor(&view);
-        try renderer.draw(frame.allocator(), &screen, &view, &vp, "file", null, null);
+        try renderer.draw(frame.allocator(), &screen, &view, &vp, "file", null, .{});
         try std.testing.expectEqual(size, vp.width);
         if (size >= 3) try std.testing.expectEqual(renderer.styles.role(.cursor).bg, screenRow(&screen, 0)[2].style.bg);
         var prompt: Prompt = .{ .prefix = ':' };
         defer prompt.deinit(gpa);
         try prompt.insert(gpa, "long日q");
-        try renderer.draw(frame.allocator(), &screen, &view, &vp, "file", null, &prompt);
+        try renderer.draw(frame.allocator(), &screen, &view, &vp, "file", null, .{ .prompt = &prompt });
         if (size > 0) try std.testing.expectEqualStrings(":", screenRow(&screen, size - 1)[0].char.grapheme);
         if (size >= 2) {
             const bottom = screenRow(&screen, size - 1);

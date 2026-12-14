@@ -36,10 +36,14 @@ pub const Viewport = struct {
     /// below EOF counts toward the bottom margin. A hidden pane keeps its anchor.
     pub fn revealCursor(self: *Viewport, view: *const View) void {
         std.debug.assert(view.buffer == self.buffer);
+        const set = view.selectionSet();
+        self.revealPosition(set.items.items[set.primary].cursor(&self.buffer.document));
+    }
+
+    /// Reveal a code-point boundary without changing the view's selections.
+    pub fn revealPosition(self: *Viewport, cursor: usize) void {
         if (self.width == 0 or self.height == 0) return;
         const doc = &self.buffer.document;
-        const set = view.selectionSet();
-        const cursor = set.items.items[set.primary].cursor(doc);
         const margin = @min(self.scrolloff, (self.height - 1) / 2);
         const bottom = self.height - 1 - margin;
 

@@ -60,6 +60,7 @@ pub const Theme = struct {
         for (&result.ui.values, &source.ui.values) |*dst, src| dst.* = depth.convert(src);
         for (&result.highlights.values, &source.highlights.values) |*dst, src| dst.* = depth.convert(src);
         if (depth == .mono) {
+            result.ui.getPtr(.search_match).bold = true;
             result.ui.getPtr(.selection).reverse = true;
             const cursor = result.ui.getPtr(.cursor);
             cursor.reverse = true;

@@ -209,6 +209,12 @@ pub const Buffer = struct {
         return &self.selection_sets.getPtr(id).?.selections;
     }
 
+    /// Exchange a prepared set for the current one without changing its id
+    /// or history. Both sets must be for this document and use its allocator.
+    pub fn swapSelections(self: *Buffer, id: SelectionSetId, prepared: *Selections) void {
+        std.mem.swap(Selections, &self.selection_sets.getPtr(id).?.selections, prepared);
+    }
+
     /// Add `sel` to the selection set `id` as its primary, as
     /// `Selections.add` does.
     pub fn addSelection(self: *Buffer, id: SelectionSetId, sel: Selection) Allocator.Error!void {
