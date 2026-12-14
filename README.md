@@ -28,7 +28,8 @@ and then `./zig-out/bin/fie <file>`. Pass one UTF-8 file or `--help`.
 A missing file starts empty and is created on the first write.
 
 - Press `i` to insert, `Esc` for normal mode, `v` to select. Move with
-  `h`/`j`/`k`/`l` or the arrows. See [view behavior](#current-view-behavior)
+  `h`/`j`/`k`/`l` or the arrows. `Ctrl-u` and `Ctrl-d` scroll up and
+  down half a page. See [view behavior](#current-view-behavior)
   for logical and visual movement. `u` undoes and `U` redoes.
 - `/` [searches forward](#literal-search), `?` backward. Type a literal,
   then press Enter to select the match or Esc to cancel. `*` searches
@@ -670,10 +671,17 @@ the keys are in [src/keymap.zig](src/keymap.zig) and actions in
   was made.
 - **`j` and `k` move by document line; `Alt-j` and `Alt-k` by visual row.**
   Both take counts in normal and select modes and extend in select mode.
-  Down and Up move by visual row in all three modes. The caller supplies
-  the available text columns after the gutter as `action.Context.text_width`
-  with each key. With no layout (`.{}` or width zero), visual motions
-  return `LayoutUnavailable`; logical motions still work.
+  Down and Up move by visual row in all three modes. Callers supply the
+  active viewport in `action.Context`, or just `text_width` for visual
+  motions without scrolling. Without a width, visual motions return
+  `LayoutUnavailable`; logical motions still work.
+- **`Ctrl-u` and `Ctrl-d` scroll up and down half a page** in normal and
+  select modes. They move each cursor by half the text height in visual
+  rows, rounded down but at least one. Counts multiply that distance.
+  Select mode extends. The primary cursor keeps its screen row where
+  document boundaries and scroll margins allow. These commands require
+  a nonempty viewport. In insert mode and prompts `Ctrl-u` still deletes
+  back to the start.
 - **Insert mode types at each block cursor,** as Helix does; Backspace
   deletes the character before it, and the arrows move it. The keys into
   insert mode place the cursors first: `i` turns each selection backward,

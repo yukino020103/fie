@@ -32,38 +32,73 @@ pub const Viewport = struct {
         return .{ .width = self.width, .tab_width = self.buffer.tab_width };
     }
 
+    fn primaryCursor(self: *const Viewport, view: *const View) usize {
+        std.debug.assert(view.buffer == self.buffer);
+        const set = view.selectionSet();
+        return set.items.items[set.primary].cursor(&self.buffer.document);
+    }
+
+    /// Move every cursor by half the text height per count. Position the
+    /// top from the actual destination, not the requested distance: near
+    /// EOF the cursor may have moved fewer rows, or none at all.
+    pub fn halfPage(self: *Viewport, view: *const View, direction: layout.Direction, count: usize) error{LayoutUnavailable}!void {
+        if (self.width == 0 or self.height == 0) return error.LayoutUnavailable;
+        const before = self.primaryCursor(view);
+        const distance = @max(1, self.height / 2) *| count;
+        self.buffer.select(view.selections, .{ .move = .{
+            .motion = switch (direction) {
+                .up => .{ .visual_up = distance },
+                .down => .{ .visual_down = distance },
+            },
+            .extend = view.mode == .select,
+        } }, self.width);
+
+        const after = self.primaryCursor(view);
+        if (before == after) return;
+        const row = self.screenRow(before) orelse return self.revealPosition(after);
+        self.placeAt(after, row.index);
+    }
+
+    const ScreenRow = struct { index: usize, at_start: bool };
+
+    fn screenRow(self: *const Viewport, cursor: usize) ?ScreenRow {
+        var rows = self.visibleRows();
+        var index: usize = 0;
+        var at_start = false;
+        while (rows.next()) |row| : (index += 1) {
+            const visual = row.visual;
+            if (index == 0) at_start = visual.range.start == 0;
+            if (cursor < visual.range.start) return null;
+            if (cursor < visual.range.end or (visual.last and cursor == visual.range.end))
+                return .{ .index = index, .at_start = at_start };
+        }
+        return null;
+    }
+
+    fn placeAt(self: *Viewport, cursor: usize, index: usize) void {
+        const top = layout.moveRows(&self.buffer.document, cursor, .up, index, self.options());
+        self.buffer.setAnchor(self.anchor, top.visual.range.start);
+    }
+
     /// Keep the primary block cursor within the scroll margins. Blank space
     /// below EOF counts toward the bottom margin. A hidden pane keeps its anchor.
     pub fn revealCursor(self: *Viewport, view: *const View) void {
-        std.debug.assert(view.buffer == self.buffer);
-        const set = view.selectionSet();
-        self.revealPosition(set.items.items[set.primary].cursor(&self.buffer.document));
+        self.revealPosition(self.primaryCursor(view));
     }
 
     /// Reveal a code-point boundary without changing the view's selections.
     pub fn revealPosition(self: *Viewport, cursor: usize) void {
         if (self.width == 0 or self.height == 0) return;
-        const doc = &self.buffer.document;
         const margin = @min(self.scrolloff, (self.height - 1) / 2);
         const bottom = self.height - 1 - margin;
 
-        // Look no further than the bottom margin, even after a distant jump.
         // Reflow can put the cursor before the anchor but on the same row.
-        var rows = self.visibleRows();
-        const first = rows.next().?.visual;
-        var row = first;
-        var index: usize = 0;
-        const above = while (true) : (index += 1) {
-            if (cursor < row.range.start) break margin;
-            if (cursor < row.range.end or (row.last and cursor == row.range.end)) {
-                if (index >= margin or first.range.start == 0) return;
-                break margin;
-            }
-            if (index == bottom) break bottom;
-            row = rows.next().?.visual;
-        };
-        const top = layout.moveRows(doc, cursor, .up, above, self.options());
-        self.buffer.setAnchor(self.anchor, top.visual.range.start);
+        const anchor = self.buffer.anchor(self.anchor);
+        if (self.screenRow(cursor)) |row| {
+            if (row.index < margin) {
+                if (!row.at_start) self.placeAt(cursor, margin);
+            } else if (row.index > bottom) self.placeAt(cursor, bottom);
+        } else self.placeAt(cursor, if (cursor < anchor) margin else bottom);
     }
 
     /// Start with the row containing the anchor, without snapping the anchor
@@ -98,6 +133,91 @@ fn expectRows(viewport: *const Viewport, starts: []const usize) !void {
         try std.testing.expectEqual(start, row.visual.range.start);
     }
     try std.testing.expect(rows.next() == null);
+}
+
+test "half pages keep the primary screen row, move all cursors and clamp saturated counts" {
+    const gpa = std.testing.allocator;
+    var buf = try Buffer.init(gpa, "0\n1\n2\n3\n4\n5\n6\n7\n8\n9", null);
+    defer buf.deinit();
+    var registers: Registers = .init(gpa);
+    defer registers.deinit();
+    var state: @import("search.zig").Search = .{ .gpa = gpa };
+    defer state.deinit();
+    var view = try View.init(&buf, .point(0), &keymap.default, &registers, &state);
+    defer view.deinit();
+    try buf.addSelection(view.selections, .point(2));
+    var vp = try Viewport.init(&buf, 8, 5);
+    defer vp.deinit();
+    vp.scrolloff = 1;
+    const context: @import("action.zig").Context = .{ .viewport = &vp };
+
+    try view.handle(.ctrlChar('d'), context);
+    vp.revealCursor(&view);
+    try expectRows(&vp, &.{ 4, 6, 8, 10, 12 });
+    try std.testing.expectEqual(6, vp.primaryCursor(&view));
+    try std.testing.expectEqual(4, view.selectionSet().items.items[0].cursor(&buf.document));
+
+    try view.handle(.char('2'), context);
+    try view.handle(.ctrlChar('d'), context);
+    vp.revealCursor(&view);
+    try expectRows(&vp, &.{ 12, 14, 16, 18 });
+    try std.testing.expectEqual(14, vp.primaryCursor(&view));
+    try view.handle(.ctrlChar('u'), context);
+    vp.revealCursor(&view);
+    try expectRows(&vp, &.{ 8, 10, 12, 14, 16 });
+    try std.testing.expectEqual(10, vp.primaryCursor(&view));
+
+    view.count = std.math.maxInt(usize);
+    try view.handle(.ctrlChar('d'), context);
+    vp.revealCursor(&view);
+    try std.testing.expectEqual(18, vp.primaryCursor(&view));
+    try expectRows(&vp, &.{ 16, 18 });
+    try view.handle(.ctrlChar('d'), context);
+    try expectRows(&vp, &.{ 16, 18 });
+    try view.handle(.char('9'), context);
+    try view.handle(.ctrlChar('u'), context);
+    vp.revealCursor(&view);
+    try std.testing.expectEqual(0, vp.primaryCursor(&view));
+    try expectRows(&vp, &.{ 0, 2, 4, 6, 8 });
+    try std.testing.expectEqual(0, buf.history.entries.items.len);
+}
+
+test "half pages extend by wrapped rows, including a one-row viewport" {
+    const gpa = std.testing.allocator;
+    var buf = try Buffer.init(gpa, "abcdefghijklmnopqrst\nend", null);
+    defer buf.deinit();
+    var registers: Registers = .init(gpa);
+    defer registers.deinit();
+    var state: @import("search.zig").Search = .{ .gpa = gpa };
+    defer state.deinit();
+    var view = try View.init(&buf, .point(4), &keymap.default, &registers, &state);
+    defer view.deinit();
+    var vp = try Viewport.init(&buf, 8, 4);
+    defer vp.deinit();
+    const context: @import("action.zig").Context = .{ .viewport = &vp };
+    try view.handle(.char('v'), context);
+    try view.handle(.ctrlChar('d'), context);
+    vp.revealCursor(&view);
+    // Cursor moves two rows. The top margin takes precedence near BOF.
+    try expectRows(&vp, &.{ 8, 12, 16, 20 });
+    const extended = view.selectionSet().items.items[0];
+    try std.testing.expectEqual(4, extended.anchor);
+    try std.testing.expectEqual(13, extended.head);
+
+    vp.height = 1;
+    vp.revealCursor(&view);
+    try view.handle(.ctrlChar('d'), context);
+    try expectRows(&vp, &.{16});
+    try view.handle(.ctrlChar('u'), context);
+    try expectRows(&vp, &.{12});
+    try std.testing.expectEqual(extended, view.selectionSet().items.items[0]);
+    vp.height = 0;
+    try std.testing.expectError(error.LayoutUnavailable, view.handle(.ctrlChar('u'), context));
+    vp.height = 1;
+    vp.width = 0;
+    try std.testing.expectError(error.LayoutUnavailable, view.handle(.ctrlChar('d'), context));
+    try std.testing.expectError(error.LayoutUnavailable, view.handle(.ctrlChar('d'), .{ .text_width = 8 }));
+    try std.testing.expectEqual(extended, view.selectionSet().items.items[0]);
 }
 
 test "scroll only at the margins and leave space below EOF" {

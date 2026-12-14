@@ -137,10 +137,10 @@ pub const View = struct {
     }
 
     /// Carry out `action`. Moves by characters, lines or words and line
-    /// selection multiply by `count`, searches count matches, undo and redo
-    /// repeat, paste and replace repeat each value, and `await_register` keeps it for the next
-    /// key; other actions ignore it.
-    /// A visual motion without a text width returns `LayoutUnavailable`.
+    /// selection multiply by `count`, as do half-page jumps. Searches count
+    /// matches, undo and redo repeat, paste and replace repeat each value,
+    /// and `await_register` keeps it for the next key; other actions ignore it.
+    /// Visual motions need a text width; half-page jumps need a viewport.
     pub fn perform(self: *View, act: Action, count: ?usize, context: Context) !void {
         const times = count orelse 1;
         switch (act) {
@@ -158,7 +158,7 @@ pub const View = struct {
             },
             .selections => |selection_transform| self.buffer.select(self.selections, switch (selection_transform) {
                 .move => |m| move: {
-                    if (context.text_width == 0 and (m.motion == .visual_up or m.motion == .visual_down))
+                    if (context.width() == 0 and (m.motion == .visual_up or m.motion == .visual_down))
                         return error.LayoutUnavailable;
                     const motion: Motion = switch (m.motion) {
                         // Every motion that takes a count takes it as `usize`.
@@ -171,8 +171,12 @@ pub const View = struct {
                 },
                 .select_lines => |n| .{ .select_lines = n *| times },
                 else => selection_transform,
-            }, context.text_width),
+            }, context.width()),
             .view => |view_action| switch (view_action) {
+                .half_page => |direction| {
+                    const viewport = context.viewport orelse return error.LayoutUnavailable;
+                    try viewport.halfPage(self, direction, times);
+                },
                 .dismiss_matches => self.show_matches = false,
                 .enter_mode => |mode| self.enterMode(mode),
                 .checkpoint => if (self.mode == .insert) {

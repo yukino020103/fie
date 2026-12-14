@@ -3,10 +3,15 @@ const TextTransform = transform.TextTransform;
 const SelectionTransform = transform.SelectionTransform;
 const Mode = @import("view.zig").Mode;
 
-/// Geometry supplied by the caller for this key or action, not kept on
-/// the view. Zero means no layout is available.
+/// Geometry borrowed for this key or action, never retained by the view.
+/// A caller without a viewport can still supply a width for visual motions.
 pub const Context = struct {
+    viewport: ?*@import("viewport.zig").Viewport = null,
     text_width: usize = 0,
+
+    pub fn width(self: Context) usize {
+        return if (self.viewport) |vp| vp.width else self.text_width;
+    }
 };
 
 /// What a key, a command palette entry or an agent asks fie to do, tagged by
@@ -48,6 +53,7 @@ pub const BufferAction = union(enum) {
 };
 
 pub const ViewAction = union(enum) {
+    half_page: @import("layout.zig").Direction,
     dismiss_matches,
     enter_mode: Mode,
     /// In insert mode, end the undo step and start another.

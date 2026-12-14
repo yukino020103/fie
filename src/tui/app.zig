@@ -192,7 +192,7 @@ const App = struct {
                         self.focus = .{ .search = try Session.init(view, &self.viewport, if (key.code.char == '/') .forward else .backward, count) };
                     }
                 } else {
-                    try self.editor.handle(key, .{ .text_width = self.viewport.width });
+                    try self.editor.handle(key, .{ .viewport = &self.viewport });
                     if (view.wrapped) |dir| self.message = wrapMessage(dir);
                 }
             },

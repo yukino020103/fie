@@ -108,6 +108,8 @@ fn motions(comptime extend: bool) []const Binding {
         bind(.char('k'), move(.{ .up = 1 }, extend)),
         bind(.altChar('j'), move(.{ .visual_down = 1 }, extend)),
         bind(.altChar('k'), move(.{ .visual_up = 1 }, extend)),
+        bind(.ctrlChar('u'), &.{.{ .view = .{ .half_page = .up } }}),
+        bind(.ctrlChar('d'), &.{.{ .view = .{ .half_page = .down } }}),
         bind(down, move(.{ .visual_down = 1 }, extend)),
         bind(up, move(.{ .visual_up = 1 }, extend)),
         bind(home, move(.line_start, extend)),
