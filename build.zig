@@ -86,9 +86,10 @@ pub fn build(b: *std.Build) void {
     const vaxis = b.dependency("vaxis", .{ .target = target, .optimize = optimize });
     exe.root_module.addImport("vaxis", vaxis.module("vaxis"));
 
+    // Compiling the highlight query dominates startup with a Debug runtime.
     const tree_sitter = b.dependency("tree_sitter", .{
         .target = target,
-        .optimize = optimize,
+        .optimize = if (optimize == .debug) .safe else optimize,
     });
     mod.addImport("tree-sitter", tree_sitter.module("tree_sitter"));
 
