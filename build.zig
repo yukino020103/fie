@@ -83,6 +83,9 @@ pub fn build(b: *std.Build) void {
         }),
     });
 
+    const vaxis = b.dependency("vaxis", .{ .target = target, .optimize = optimize });
+    exe.root_module.addImport("vaxis", vaxis.module("vaxis"));
+
     const tree_sitter = b.dependency("tree_sitter", .{
         .target = target,
         .optimize = optimize,

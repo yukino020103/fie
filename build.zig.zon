@@ -32,6 +32,10 @@
     // Once all dependencies are fetched, `zig build` no longer requires
     // internet connectivity.
     .dependencies = .{
+        .vaxis = .{
+            .url = "git+https://github.com/rockorager/libvaxis.git#f5d0596d10984cfecfd592e163898afa6d68c89f",
+            .hash = "vaxis-0.6.0-BWNV_EJ4DwDwfEmfTvcgB7e6caer9Q3DHVxLP7aGz7ZF",
+        },
         .tree_sitter = .{
             .path = "vendor/zig-tree-sitter",
         },

@@ -13,6 +13,10 @@ const source_code =
 
 const fie = @import("fie");
 
+test {
+    _ = @import("tui/terminal.zig");
+}
+
 pub fn main(init: std.process.Init) !void {
     const language = tree_sitter_zig();
     defer language.destroy();

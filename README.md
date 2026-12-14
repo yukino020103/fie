@@ -43,6 +43,26 @@ set.
   modes, grammar, counts and transient states of Vim, Neovim, Helix,
   Kakoune and other modal editors, from their own documentation.
 
+## Terminal backend
+
+The executable uses the low-level [Vaxis](https://github.com/rockorager/libvaxis)
+library pinned in `build.zig.zon`. The `fie` library does not import Vaxis.
+The executable still runs the Tree-sitter demo; the backend is not yet
+connected to the editor.
+
+- [Terminal](src/tui/terminal.zig) owns the raw terminal, alternate screen
+  and input reader. The application thread takes events, draws into the
+  current cell grid and presents the frame. A resize replaces that grid.
+- Key presses become [fie keys](src/key.zig). Text containing several
+  Unicode scalars and bracketed pastes arrive separately from key bindings.
+  The application consumes borrowed text before asking for the next event.
+- On POSIX, when Kitty keyboard disambiguation is active, Esc sends its
+  own complete sequence. A lone escape byte starts an unfinished sequence.
+  With traditional encoding, fie waits up to 25 ms for more input before
+  treating that byte as an Esc key press.
+- Keep the terminal in place from `init` through `deinit`. Deinitializing
+  stops input, leaves the alternate screen and restores terminal settings.
+
 ## Current rope behavior
 
 The implementation and tests live together in [src/rope.zig](src/rope.zig).
