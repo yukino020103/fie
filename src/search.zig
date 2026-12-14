@@ -4,7 +4,41 @@ const document = @import("document.zig");
 const Document = document.Document;
 const Range = document.Range;
 
-pub const Direction = enum { forward, backward };
+pub const Direction = enum {
+    forward,
+    backward,
+
+    pub fn reverse(self: Direction) Direction {
+        return if (self == .forward) .backward else .forward;
+    }
+};
+
+/// A pattern shared by the editor's views, independent of their documents.
+pub const Search = struct {
+    gpa: Allocator,
+    literal: ?Literal = null,
+    direction: Direction = .forward,
+
+    pub fn deinit(self: *Search) void {
+        if (self.literal) |*literal| literal.deinit(self.gpa);
+        self.* = undefined;
+    }
+
+    /// Replace the old search only after the new pattern has compiled.
+    pub fn remember(self: *Search, doc: *const Document, range: Range, direction: Direction) !void {
+        const text = try doc.slice(range, self.gpa);
+        errdefer self.gpa.free(text);
+        const literal = try Literal.fromOwned(self.gpa, text);
+        if (self.literal) |*old| old.deinit(self.gpa);
+        self.literal = literal;
+        self.direction = direction;
+    }
+};
+
+pub const Match = struct {
+    range: Range,
+    wrapped: bool,
+};
 
 /// An owned UTF-8 literal. Keep both prefix tables so reversing a search
 /// doesn't require rebuilding the pattern or reversing the source bytes.
@@ -13,15 +47,19 @@ pub const Literal = struct {
     prefixes: []const usize,
 
     pub fn init(gpa: Allocator, text: []const u8) !Literal {
-        if (text.len == 0) return error.EmptyPattern;
         if (!std.unicode.utf8ValidateSlice(text)) return error.InvalidUtf8;
+        const owned = try gpa.dupe(u8, text);
+        errdefer gpa.free(owned);
+        return fromOwned(gpa, owned);
+    }
+
+    fn fromOwned(gpa: Allocator, text: []const u8) !Literal {
+        if (text.len == 0) return error.EmptyPattern;
         const count = std.math.mul(usize, text.len, 2) catch return error.OutOfMemory;
         const prefixes = try gpa.alloc(usize, count);
-        errdefer gpa.free(prefixes);
-        const owned = try gpa.dupe(u8, text);
-        buildTable(.forward, owned, prefixes[0..text.len]);
-        buildTable(.backward, owned, prefixes[text.len..]);
-        return .{ .text = owned, .prefixes = prefixes };
+        buildTable(.forward, text, prefixes[0..text.len]);
+        buildTable(.backward, text, prefixes[text.len..]);
+        return .{ .text = text, .prefixes = prefixes };
     }
 
     pub fn deinit(self: *Literal, gpa: Allocator) void {
@@ -34,14 +72,47 @@ pub const Literal = struct {
     /// UTF-8 pattern can only match at code-point boundaries in a Document.
     pub fn find(self: *const Literal, doc: *const Document, range: Range, direction: Direction) error{InvalidRange}!?Range {
         if (range.start > range.end or range.end > doc.len()) return error.InvalidRange;
-        if (range.end - range.start < self.text.len) return null;
+        var count: usize = 1;
         return switch (direction) {
-            inline else => |dir| self.scan(doc, range, dir),
+            inline else => |dir| self.scan(doc, range, dir, &count),
         };
     }
 
-    fn scan(self: *const Literal, doc: *const Document, range: Range, comptime dir: Direction) ?Range {
+    /// Count starts strictly after (or before) `from`, wrapping once per
+    /// cycle. The occurrence at `from` comes last. A match never spans EOF.
+    pub fn nth(self: *const Literal, doc: *const Document, from: usize, direction: Direction, count: usize) ?Match {
+        std.debug.assert(from <= doc.len() and count != 0);
         const len = self.text.len;
+        if (doc.len() < len) return null;
+
+        // Partition possible *starts*, not the bytes being searched. The
+        // byte ranges share len-1 bytes so a match crossing the cut counts
+        // exactly once, including when occurrences overlap.
+        const cut = @min(if (direction == .forward) from +| 1 else from, doc.len() - len + 1);
+        const left: Range = .{ .start = 0, .end = cut + (len - 1) };
+        const right: Range = .{ .start = cut, .end = doc.len() };
+        const first, const second = if (direction == .forward) .{ right, left } else .{ left, right };
+        var remaining = count;
+        var wrapped = false;
+        while (true) {
+            switch (direction) {
+                inline else => |dir| {
+                    if (self.scan(doc, first, dir, &remaining)) |range| return .{ .range = range, .wrapped = wrapped };
+                    wrapped = true;
+                    if (self.scan(doc, second, dir, &remaining)) |range| return .{ .range = range, .wrapped = true };
+                },
+            }
+            // One complete cycle tells us how many matches exist. Even a
+            // saturated key count needs at most one more pass.
+            const matches = count - remaining;
+            if (matches == 0) return null;
+            remaining = (remaining - 1) % matches + 1;
+        }
+    }
+
+    fn scan(self: *const Literal, doc: *const Document, range: Range, comptime dir: Direction, count: *usize) ?Range {
+        const len = self.text.len;
+        if (range.end - range.start < len) return null;
         const table = if (dir == .forward) self.prefixes[0..len] else self.prefixes[len..];
         var at = if (dir == .forward) range.start else range.end;
         var remaining = range.end - range.start;
@@ -52,8 +123,12 @@ pub const Literal = struct {
             for (0..n) |i| {
                 matched = advance(dir, self.text, table, matched, byte(dir, chunk, i));
                 if (matched == len) {
-                    const start = if (dir == .forward) at + i + 1 - len else at - i - 1;
-                    return .{ .start = start, .end = start + len };
+                    count.* -= 1;
+                    if (count.* == 0) {
+                        const start = if (dir == .forward) at + i + 1 - len else at - i - 1;
+                        return .{ .start = start, .end = start + len };
+                    }
+                    matched = table[len - 1];
                 }
             }
             remaining -= n;
@@ -120,6 +195,55 @@ test "split Unicode and repeated prefixes across multiple leaves in both directi
             try std.testing.expectEqual(@as(?Range, match), try literal.find(&doc, whole, dir));
         }
     }
+}
+
+test "count overlapping starts once per cycle in either direction, even across a leaf" {
+    const gpa = std.testing.allocator;
+    var text: [1030]u8 = @splat(' ');
+    @memcpy(text[1021..], "ababababa");
+    var doc = try Document.init(&text, gpa);
+    defer doc.deinit();
+    var pattern = try Literal.init(gpa, "aba");
+    defer pattern.deinit(gpa);
+
+    // Four matches starting at 1021, 1023, 1025 and 1027. The first
+    // wrapped match can straddle the boundary between the two scans.
+    for ([_]Direction{ .forward, .backward }) |dir| {
+        for (0..4) |index| {
+            for ([_]usize{ 1, 2, 3, 4, 5, 10, std.math.maxInt(usize) }) |count| {
+                const target = switch (dir) {
+                    .forward => (index + count % 4) % 4,
+                    .backward => (index + 4 - count % 4) % 4,
+                };
+                const start = 1021 + 2 * target;
+                const wrapped = count > (if (dir == .forward) 3 - index else index);
+                const result = pattern.nth(&doc, 1021 + 2 * index, dir, count).?;
+                try std.testing.expectEqual(Match{ .range = .{ .start = start, .end = start + 3 }, .wrapped = wrapped }, result);
+            }
+        }
+    }
+    try std.testing.expectEqual(1023, pattern.nth(&doc, 1024, .backward, 1).?.range.start);
+    try std.testing.expectEqual(1025, pattern.nth(&doc, 1024, .forward, 1).?.range.start);
+    try std.testing.expectEqual(1027, pattern.nth(&doc, doc.len(), .backward, 1).?.range.start);
+    try std.testing.expectEqual(1021, pattern.nth(&doc, doc.len(), .forward, 1).?.range.start);
+}
+
+test "a failed pattern replacement leaves the previous compiled search and direction usable" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, struct {
+        fn replace(gpa: Allocator) !void {
+            var doc = try Document.init("abc def abc", std.testing.allocator);
+            defer doc.deinit();
+            var state: Search = .{ .gpa = gpa };
+            defer state.deinit();
+            try state.remember(&doc, .{ .start = 0, .end = 3 }, .backward);
+            state.remember(&doc, .{ .start = 4, .end = 7 }, .forward) catch |err| {
+                try std.testing.expectEqual(Direction.backward, state.direction);
+                try std.testing.expectEqual(8, state.literal.?.nth(&doc, 0, state.direction, 1).?.range.start);
+                return err;
+            };
+            try std.testing.expectEqual(4, state.literal.?.nth(&doc, 0, state.direction, 1).?.range.start);
+        }
+    }.replace, .{});
 }
 
 test "invalid patterns and ranges" {

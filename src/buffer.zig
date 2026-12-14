@@ -11,6 +11,7 @@ const Syntax = @import("syntax.zig").Syntax;
 const selection = @import("selection.zig");
 const Selection = selection.Selection;
 const Selections = selection.Selections;
+const search = @import("search.zig");
 const transform = @import("transform.zig");
 const TextTransform = transform.TextTransform;
 const SelectionTransform = transform.SelectionTransform;
@@ -292,6 +293,13 @@ pub const Buffer = struct {
             .width = text_width,
             .tab_width = self.tab_width,
         }, &self.selection_sets.getPtr(id).?.selections);
+    }
+
+    /// Select matches in one set without editing text or recording history.
+    /// Returns whether the search wrapped.
+    pub fn selectMatches(self: *Buffer, id: SelectionSetId, literal: *const search.Literal, direction: search.Direction, count: usize, extend: bool) error{NoMatch}!bool {
+        const set = &self.selection_sets.getPtr(id).?.selections;
+        return set.selectMatches(&self.document, literal, direction, count, extend);
     }
 
     /// Replace `out` with the highlights in `range`, as `Syntax.highlights`

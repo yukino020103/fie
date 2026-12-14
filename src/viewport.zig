@@ -102,7 +102,9 @@ test "scroll only at the margins and leave space below EOF" {
     defer buf.deinit();
     var registers: Registers = .init(gpa);
     defer registers.deinit();
-    var view = try View.init(&buf, .point(6), &keymap.default, &registers);
+    var state: @import("search.zig").Search = .{ .gpa = gpa };
+    defer state.deinit();
+    var view = try View.init(&buf, .point(6), &keymap.default, &registers, &state);
     defer view.deinit();
     var viewport = try Viewport.init(&buf, 8, 5);
     defer viewport.deinit();
@@ -138,7 +140,9 @@ test "a distant jump to the empty final line and resizing to tiny or hidden area
     defer buf.deinit();
     var registers: Registers = .init(gpa);
     defer registers.deinit();
-    var view = try View.init(&buf, .point(text.len), &keymap.default, &registers);
+    var state: @import("search.zig").Search = .{ .gpa = gpa };
+    defer state.deinit();
+    var view = try View.init(&buf, .point(text.len), &keymap.default, &registers, &state);
     defer view.deinit();
     var viewport = try Viewport.init(&buf, 12, 13);
     defer viewport.deinit();
@@ -173,7 +177,9 @@ test "reflow preserves the anchor within a wrapped row until the cursor needs to
     defer buf.deinit();
     var registers: Registers = .init(gpa);
     defer registers.deinit();
-    var view = try View.init(&buf, .point(12), &keymap.default, &registers);
+    var state: @import("search.zig").Search = .{ .gpa = gpa };
+    defer state.deinit();
+    var view = try View.init(&buf, .point(12), &keymap.default, &registers, &state);
     defer view.deinit();
     var viewport = try Viewport.init(&buf, 8, 1);
     defer viewport.deinit();
@@ -205,7 +211,9 @@ test "independent viewports follow the primary cursor and track agent edits abov
     defer buf.deinit();
     var registers: Registers = .init(gpa);
     defer registers.deinit();
-    var view = try View.init(&buf, .point(0), &keymap.default, &registers);
+    var state: @import("search.zig").Search = .{ .gpa = gpa };
+    defer state.deinit();
+    var view = try View.init(&buf, .point(0), &keymap.default, &registers, &state);
     defer view.deinit();
     try buf.addSelection(view.selections, .point(8));
     var tall = try Viewport.init(&buf, 8, 4);
@@ -243,7 +251,9 @@ test "an empty document exposes its one cursor row" {
     defer buf.deinit();
     var registers: Registers = .init(gpa);
     defer registers.deinit();
-    var view = try View.init(&buf, .point(0), &keymap.default, &registers);
+    var state: @import("search.zig").Search = .{ .gpa = gpa };
+    defer state.deinit();
+    var view = try View.init(&buf, .point(0), &keymap.default, &registers, &state);
     defer view.deinit();
     var viewport = try Viewport.init(&buf, 1, 7);
     defer viewport.deinit();

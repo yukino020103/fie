@@ -17,6 +17,7 @@ const Selection = selection.Selection;
 const Selections = selection.Selections;
 const Motion = selection.Motion;
 const Registers = @import("register.zig").Registers;
+const search = @import("search.zig");
 
 pub const Mode = enum { normal, insert, select };
 
@@ -24,12 +25,16 @@ pub const Mode = enum { normal, insert, select };
 /// keys typed so far of a binding that isn't complete. Keys go through the
 /// current mode's table of `keymap` into actions.
 pub const View = struct {
-    /// Borrowed, as are `keymap` and `registers`; each must outlive the view.
+    /// Borrowed, as are `keymap`, `registers` and `search_state`.
+    /// Each must outlive the view.
     buffer: *Buffer,
     selections: SelectionSetId,
     keymap: *const Keymap,
     /// Shared with other views.
     registers: *Registers,
+    search_state: *search.Search,
+    /// Direction of a wrap during the most recent key, for status feedback.
+    wrapped: ?search.Direction = null,
     mode: Mode = .normal,
     /// A count typed in normal or select mode.
     count: ?usize = null,
@@ -44,12 +49,13 @@ pub const View = struct {
     appending: bool = false,
 
     /// A view whose selection set holds `initial`, in normal mode.
-    pub fn init(buffer: *Buffer, initial: Selection, map: *const Keymap, registers: *Registers) std.mem.Allocator.Error!View {
+    pub fn init(buffer: *Buffer, initial: Selection, map: *const Keymap, registers: *Registers, search_state: *search.Search) std.mem.Allocator.Error!View {
         return .{
             .buffer = buffer,
             .selections = try buffer.addSelectionSet(initial),
             .keymap = map,
             .registers = registers,
+            .search_state = search_state,
         };
     }
 
@@ -73,6 +79,7 @@ pub const View = struct {
     /// Alt is typed. Any other unbound key cancels a count, prefix or
     /// register.
     pub fn handle(self: *View, key: Key, context: Context) !void {
+        self.wrapped = null;
         if (self.awaiting_register) {
             self.awaiting_register = false;
             switch (key.code) {
@@ -128,8 +135,8 @@ pub const View = struct {
     }
 
     /// Carry out `action`. Moves by characters, lines or words and line
-    /// selection multiply by `count`, undo and redo repeat, paste and
-    /// replace repeat each value, and `await_register` keeps it for the next
+    /// selection multiply by `count`, searches count matches, undo and redo
+    /// repeat, paste and replace repeat each value, and `await_register` keeps it for the next
     /// key; other actions ignore it.
     /// A visual motion without a text width returns `LayoutUnavailable`.
     pub fn perform(self: *View, act: Action, count: ?usize, context: Context) !void {
@@ -173,6 +180,19 @@ pub const View = struct {
                     self.count = count;
                 },
                 .append => try self.append(),
+            },
+            .search => |request| {
+                const state = self.search_state;
+                if (request == .selection) {
+                    const set = self.selectionSet();
+                    const primary = set.items.items[set.primary];
+                    try state.remember(&self.buffer.document, primary.range(), .forward);
+                }
+                const literal = if (state.literal) |*literal| literal else return error.NoPreviousSearch;
+                const direction = if (request == .previous) state.direction.reverse() else state.direction;
+                const extend = self.mode == .select and request != .selection;
+                if (try self.buffer.selectMatches(self.selections, literal, direction, times, extend))
+                    self.wrapped = direction;
             },
             .registers => |register_action| {
                 const name = self.register orelse Registers.default;
@@ -408,13 +428,120 @@ fn expectSelections(view: *const View, expected: []const Selection) !void {
     try std.testing.expectEqualSlices(Selection, expected, view.selectionSet().items.items);
 }
 
+test "search selects overlapping matches in direction, counts, wraps and leaves history untouched" {
+    const gpa = std.testing.allocator;
+    var buffer = try Buffer.init(gpa, "ababa aba", null);
+    defer buffer.deinit();
+    var registers: Registers = .init(gpa);
+    defer registers.deinit();
+    var state: search.Search = .{ .gpa = gpa };
+    defer state.deinit();
+    var view = try View.init(&buffer, .{ .anchor = 0, .head = 3, .goal = .{ .logical = 7 } }, &keymap.default, &registers, &state);
+    defer view.deinit();
+
+    try std.testing.expectError(error.NoPreviousSearch, press(&view, "n"));
+    try press(&view, "y*");
+    try expectSelections(&view, &.{.{ .anchor = 2, .head = 5 }});
+    try std.testing.expectEqual(null, view.wrapped);
+    try press(&view, "N");
+    try expectSelections(&view, &.{.{ .anchor = 3, .head = 0 }});
+    try press(&view, "N");
+    try expectSelections(&view, &.{.{ .anchor = 9, .head = 6 }});
+    try std.testing.expectEqual(search.Direction.backward, view.wrapped.?);
+    try press(&view, "2n");
+    try expectSelections(&view, &.{.{ .anchor = 2, .head = 5 }});
+    try std.testing.expectEqual(search.Direction.forward, view.wrapped.?);
+    try press(&view, "n");
+    try expectSelections(&view, &.{.{ .anchor = 6, .head = 9 }});
+    try std.testing.expectEqual(null, view.wrapped);
+    try expectRegister(&registers, Registers.default, &.{"aba"});
+    try std.testing.expectEqual(0, buffer.document.version);
+    try std.testing.expect(!buffer.document.dirty);
+    try std.testing.expectEqual(0, buffer.history.entries.items.len);
+}
+
+test "one primary literal moves each selection, reorders the primary and merges duplicate destinations" {
+    const gpa = std.testing.allocator;
+    var buffer = try Buffer.init(gpa, "a x b x", null);
+    defer buffer.deinit();
+    var registers: Registers = .init(gpa);
+    defer registers.deinit();
+    var state: search.Search = .{ .gpa = gpa };
+    defer state.deinit();
+    var view = try View.init(&buffer, .point(0), &keymap.default, &registers, &state);
+    defer view.deinit();
+    try buffer.addSelection(view.selections, .point(1));
+    try buffer.addSelection(view.selections, .point(2));
+    try press(&view, "*");
+    try expectSelections(&view, &.{ .{ .anchor = 2, .head = 3 }, .{ .anchor = 6, .head = 7 } });
+    try std.testing.expectEqual(1, view.selectionSet().primary);
+    try press(&view, "n");
+    try expectSelections(&view, &.{ .{ .anchor = 2, .head = 3 }, .{ .anchor = 6, .head = 7 } });
+    try std.testing.expectEqual(0, view.selectionSet().primary);
+    try press(&view, "d");
+    try expectText(&buffer, "a  b ");
+    try std.testing.expectError(error.NoMatch, press(&view, "n"));
+    try press(&view, "un");
+    try expectSelections(&view, &.{ .{ .anchor = 2, .head = 3 }, .{ .anchor = 6, .head = 7 } });
+    try press(&view, "U");
+    try std.testing.expectError(error.NoMatch, press(&view, "N"));
+    try expectText(&buffer, "a  b ");
+}
+
+test "search remembers a backward direction, extends in select mode and types in insert mode" {
+    const gpa = std.testing.allocator;
+    var buffer = try Buffer.init(gpa, "foo foo foo", null);
+    defer buffer.deinit();
+    var registers: Registers = .init(gpa);
+    defer registers.deinit();
+    var state: search.Search = .{ .gpa = gpa };
+    defer state.deinit();
+    try state.remember(&buffer.document, .{ .start = 0, .end = 3 }, .backward);
+    var view = try View.init(&buffer, .point(7), &keymap.default, &registers, &state);
+    defer view.deinit();
+    try press(&view, "n");
+    try expectSelections(&view, &.{.{ .anchor = 7, .head = 4 }});
+    try press(&view, "N");
+    try expectSelections(&view, &.{.{ .anchor = 8, .head = 11 }});
+    try press(&view, "v2n");
+    try expectSelections(&view, &.{.{ .anchor = 9, .head = 0 }});
+    try press(&view, "<esc>ggvn");
+    try expectSelections(&view, &.{.{ .anchor = 0, .head = 11 }});
+    try press(&view, "<esc>i*nN<esc>");
+    try expectText(&buffer, "*nNfoo foo foo");
+}
+
+test "View selects literal Unicode across LF and a rope boundary, retaining the only match" {
+    const gpa = std.testing.allocator;
+    var text: [1034]u8 = @splat(' ');
+    @memcpy(text[1023..], "日\nx 日\nx");
+    var buffer = try Buffer.init(gpa, &text, null);
+    defer buffer.deinit();
+    var registers: Registers = .init(gpa);
+    defer registers.deinit();
+    var state: search.Search = .{ .gpa = gpa };
+    defer state.deinit();
+    var view = try View.init(&buffer, .{ .anchor = 1023, .head = 1028 }, &keymap.default, &registers, &state);
+    defer view.deinit();
+    try press(&view, "*");
+    try expectSelections(&view, &.{.{ .anchor = 1029, .head = 1034 }});
+    try press(&view, "N");
+    try expectSelections(&view, &.{.{ .anchor = 1028, .head = 1023 }});
+    try press(&view, "dn");
+    try expectSelections(&view, &.{.{ .anchor = 1024, .head = 1029 }});
+    try press(&view, "N");
+    try expectSelections(&view, &.{.{ .anchor = 1024, .head = 1029 }});
+}
+
 test "View moves with counts and prefixes" {
     const gpa = std.testing.allocator;
     var buffer = try Buffer.init(gpa, "  abcdef\nxy", null);
     defer buffer.deinit();
     var registers: Registers = .init(gpa);
     defer registers.deinit();
-    var view = try View.init(&buffer, .{ .anchor = 0, .head = 1 }, &keymap.default, &registers);
+    var state: search.Search = .{ .gpa = gpa };
+    defer state.deinit();
+    var view = try View.init(&buffer, .{ .anchor = 0, .head = 1 }, &keymap.default, &registers, &state);
     defer view.deinit();
 
     try press(&view, "3l");
@@ -444,7 +571,9 @@ test "View cancels a count or prefix on an unbound key" {
     defer buffer.deinit();
     var registers: Registers = .init(gpa);
     defer registers.deinit();
-    var view = try View.init(&buffer, .{ .anchor = 0, .head = 1 }, &keymap.default, &registers);
+    var state: search.Search = .{ .gpa = gpa };
+    defer state.deinit();
+    var view = try View.init(&buffer, .{ .anchor = 0, .head = 1 }, &keymap.default, &registers, &state);
     defer view.deinit();
 
     // `g` then an unbound key: nothing happens, and `l` moves one.
@@ -470,7 +599,9 @@ test "View extends in select mode" {
     defer buffer.deinit();
     var registers: Registers = .init(gpa);
     defer registers.deinit();
-    var view = try View.init(&buffer, .{ .anchor = 0, .head = 1 }, &keymap.default, &registers);
+    var state: search.Search = .{ .gpa = gpa };
+    defer state.deinit();
+    var view = try View.init(&buffer, .{ .anchor = 0, .head = 1 }, &keymap.default, &registers, &state);
     defer view.deinit();
 
     try press(&view, "vll");
@@ -493,7 +624,9 @@ test "View deletes in normal and select mode" {
     defer buffer.deinit();
     var registers: Registers = .init(gpa);
     defer registers.deinit();
-    var view = try View.init(&buffer, .{ .anchor = 0, .head = 1 }, &keymap.default, &registers);
+    var state: search.Search = .{ .gpa = gpa };
+    defer state.deinit();
+    var view = try View.init(&buffer, .{ .anchor = 0, .head = 1 }, &keymap.default, &registers, &state);
     defer view.deinit();
 
     try press(&view, "d");
@@ -511,7 +644,9 @@ test "View makes each insert session one undo step" {
     defer buffer.deinit();
     var registers: Registers = .init(gpa);
     defer registers.deinit();
-    var view = try View.init(&buffer, .{ .anchor = 0, .head = 1 }, &keymap.default, &registers);
+    var state: search.Search = .{ .gpa = gpa };
+    defer state.deinit();
+    var view = try View.init(&buffer, .{ .anchor = 0, .head = 1 }, &keymap.default, &registers, &state);
     defer view.deinit();
 
     // `i` turns the block cursor backward; it stays on 'x'.
@@ -546,7 +681,9 @@ test "View checkpoints an insert session with Ctrl-s" {
     defer buffer.deinit();
     var registers: Registers = .init(gpa);
     defer registers.deinit();
-    var view = try View.init(&buffer, .{ .anchor = 0, .head = 1 }, &keymap.default, &registers);
+    var state: search.Search = .{ .gpa = gpa };
+    defer state.deinit();
+    var view = try View.init(&buffer, .{ .anchor = 0, .head = 1 }, &keymap.default, &registers, &state);
     defer view.deinit();
 
     try press(&view, "iab<C-s>cd<esc>");
@@ -563,7 +700,9 @@ test "View changes a selection as one undo step" {
     defer buffer.deinit();
     var registers: Registers = .init(gpa);
     defer registers.deinit();
-    var view = try View.init(&buffer, .{ .anchor = 0, .head = 2 }, &keymap.default, &registers);
+    var state: search.Search = .{ .gpa = gpa };
+    defer state.deinit();
+    var view = try View.init(&buffer, .{ .anchor = 0, .head = 2 }, &keymap.default, &registers, &state);
     defer view.deinit();
 
     try press(&view, "cxy");
@@ -600,7 +739,9 @@ test "View enters insert mode six ways, as in Helix" {
         defer buffer.deinit();
         var registers: Registers = .init(gpa);
         defer registers.deinit();
-        var view = try View.init(&buffer, .{ .anchor = 2, .head = 5 }, &keymap.default, &registers);
+        var state: search.Search = .{ .gpa = gpa };
+        defer state.deinit();
+        var view = try View.init(&buffer, .{ .anchor = 2, .head = 5 }, &keymap.default, &registers, &state);
         defer view.deinit();
         const other = try buffer.addSelectionSet(.{ .anchor = 10, .head = 11 });
 
@@ -621,6 +762,8 @@ test "View appends after every selection" {
     const gpa = std.testing.allocator;
     var registers: Registers = .init(gpa);
     defer registers.deinit();
+    var state: search.Search = .{ .gpa = gpa };
+    defer state.deinit();
 
     // A last selection that ends the text gets a line break to take in,
     // in the same undo step; another user's cursor at the end stays on
@@ -628,7 +771,7 @@ test "View appends after every selection" {
     {
         var buffer = try Buffer.init(gpa, "abc", null);
         defer buffer.deinit();
-        var view = try View.init(&buffer, .{ .anchor = 2, .head = 3 }, &keymap.default, &registers);
+        var view = try View.init(&buffer, .{ .anchor = 2, .head = 3 }, &keymap.default, &registers, &state);
         defer view.deinit();
         const other = try buffer.addSelectionSet(.point(3));
         try press(&view, "a");
@@ -647,7 +790,7 @@ test "View appends after every selection" {
     {
         var buffer = try Buffer.init(gpa, "abc\n", null);
         defer buffer.deinit();
-        var view = try View.init(&buffer, .{ .anchor = 0, .head = 1 }, &keymap.default, &registers);
+        var view = try View.init(&buffer, .{ .anchor = 0, .head = 1 }, &keymap.default, &registers, &state);
         defer view.deinit();
         try press(&view, "xaxy<esc>");
         try expectText(&buffer, "abc\nxy\n");
@@ -657,7 +800,7 @@ test "View appends after every selection" {
     {
         var buffer = try Buffer.init(gpa, "", null);
         defer buffer.deinit();
-        var view = try View.init(&buffer, .point(0), &keymap.default, &registers);
+        var view = try View.init(&buffer, .point(0), &keymap.default, &registers, &state);
         defer view.deinit();
         try press(&view, "ax<esc>");
         try expectText(&buffer, "x");
@@ -672,7 +815,7 @@ test "View appends after every selection" {
     {
         var buffer = try Buffer.init(gpa, "abcd", null);
         defer buffer.deinit();
-        var view = try View.init(&buffer, .{ .anchor = 1, .head = 2 }, &keymap.default, &registers);
+        var view = try View.init(&buffer, .{ .anchor = 1, .head = 2 }, &keymap.default, &registers, &state);
         defer view.deinit();
         try press(&view, "ax<bs>");
         try expectText(&buffer, "abcd");
@@ -688,7 +831,7 @@ test "View appends after every selection" {
     {
         var buffer = try Buffer.init(gpa, "ab cd ef", null);
         defer buffer.deinit();
-        var view = try View.init(&buffer, .{ .anchor = 0, .head = 2 }, &keymap.default, &registers);
+        var view = try View.init(&buffer, .{ .anchor = 0, .head = 2 }, &keymap.default, &registers, &state);
         defer view.deinit();
         try buffer.addSelection(view.selections, .{ .anchor = 3, .head = 5 });
         try press(&view, "aX<esc>");
@@ -701,12 +844,14 @@ test "View opens lines below and above" {
     const gpa = std.testing.allocator;
     var registers: Registers = .init(gpa);
     defer registers.deinit();
+    var state: search.Search = .{ .gpa = gpa };
+    defer state.deinit();
 
     // Below a last line without a line break, the line gets one first.
     {
         var buffer = try Buffer.init(gpa, "ab", null);
         defer buffer.deinit();
-        var view = try View.init(&buffer, .{ .anchor = 0, .head = 1 }, &keymap.default, &registers);
+        var view = try View.init(&buffer, .{ .anchor = 0, .head = 1 }, &keymap.default, &registers, &state);
         defer view.deinit();
         try press(&view, "oX<esc>");
         try expectText(&buffer, "ab\nX\n");
@@ -716,7 +861,7 @@ test "View opens lines below and above" {
     {
         var buffer = try Buffer.init(gpa, "ab\ncd", null);
         defer buffer.deinit();
-        var view = try View.init(&buffer, .{ .anchor = 0, .head = 1 }, &keymap.default, &registers);
+        var view = try View.init(&buffer, .{ .anchor = 0, .head = 1 }, &keymap.default, &registers, &state);
         defer view.deinit();
         try buffer.addSelection(view.selections, .{ .anchor = 1, .head = 2 });
         try press(&view, "oX<esc>");
@@ -732,9 +877,11 @@ test "View inserts at a blank line's start with I" {
     const gpa = std.testing.allocator;
     var registers: Registers = .init(gpa);
     defer registers.deinit();
+    var state: search.Search = .{ .gpa = gpa };
+    defer state.deinit();
     var buffer = try Buffer.init(gpa, "a\n  \nb", null);
     defer buffer.deinit();
-    var view = try View.init(&buffer, .{ .anchor = 3, .head = 4 }, &keymap.default, &registers);
+    var view = try View.init(&buffer, .{ .anchor = 3, .head = 4 }, &keymap.default, &registers, &state);
     defer view.deinit();
     try press(&view, "IX<esc>");
     try expectText(&buffer, "a\nX  \nb");
@@ -745,9 +892,11 @@ test "View extends to a line's start or line break in select mode" {
     const gpa = std.testing.allocator;
     var registers: Registers = .init(gpa);
     defer registers.deinit();
+    var state: search.Search = .{ .gpa = gpa };
+    defer state.deinit();
     var buffer = try Buffer.init(gpa, "  foo bar\nbaz", null);
     defer buffer.deinit();
-    var view = try View.init(&buffer, .{ .anchor = 2, .head = 5 }, &keymap.default, &registers);
+    var view = try View.init(&buffer, .{ .anchor = 2, .head = 5 }, &keymap.default, &registers, &state);
     defer view.deinit();
 
     // As Helix's `put_cursor`: the anchor's character and the target's.
@@ -766,7 +915,9 @@ test "View types special keys and any character in insert mode" {
     defer buffer.deinit();
     var registers: Registers = .init(gpa);
     defer registers.deinit();
-    var view = try View.init(&buffer, .{ .anchor = 0, .head = 1 }, &keymap.default, &registers);
+    var state: search.Search = .{ .gpa = gpa };
+    defer state.deinit();
+    var view = try View.init(&buffer, .{ .anchor = 0, .head = 1 }, &keymap.default, &registers, &state);
     defer view.deinit();
 
     // Digits and keys bound in normal mode are typed.
@@ -787,7 +938,9 @@ test "View goes to the first, nth and last line" {
     defer buffer.deinit();
     var registers: Registers = .init(gpa);
     defer registers.deinit();
-    var view = try View.init(&buffer, .{ .anchor = 42, .head = 43 }, &keymap.default, &registers);
+    var state: search.Search = .{ .gpa = gpa };
+    defer state.deinit();
+    var view = try View.init(&buffer, .{ .anchor = 42, .head = 43 }, &keymap.default, &registers, &state);
     defer view.deinit();
 
     try press(&view, "ge");
@@ -812,7 +965,9 @@ test "View moves up and down a line" {
     defer buffer.deinit();
     var registers: Registers = .init(gpa);
     defer registers.deinit();
-    var view = try View.init(&buffer, .{ .anchor = 4, .head = 5 }, &keymap.default, &registers);
+    var state: search.Search = .{ .gpa = gpa };
+    defer state.deinit();
+    var view = try View.init(&buffer, .{ .anchor = 4, .head = 5 }, &keymap.default, &registers, &state);
     defer view.deinit();
 
     // Column 5 all the way down, past the short line, and back up.
@@ -843,7 +998,9 @@ test "visual keys count wrapped rows, extend and switch goals with logical movem
     defer buffer.deinit();
     var registers: Registers = .init(gpa);
     defer registers.deinit();
-    var view = try View.init(&buffer, .point(1), &keymap.default, &registers);
+    var state: search.Search = .{ .gpa = gpa };
+    defer state.deinit();
+    var view = try View.init(&buffer, .point(1), &keymap.default, &registers, &state);
     defer view.deinit();
     const context: Context = .{ .text_width = 8 };
 
@@ -872,7 +1029,9 @@ test "visual goals survive short rows but are recomputed at a different width" {
     defer buffer.deinit();
     var registers: Registers = .init(gpa);
     defer registers.deinit();
-    var view = try View.init(&buffer, .point(5), &keymap.default, &registers);
+    var state: search.Search = .{ .gpa = gpa };
+    defer state.deinit();
+    var view = try View.init(&buffer, .point(5), &keymap.default, &registers, &state);
     defer view.deinit();
     const context: Context = .{ .text_width = 8 };
 
@@ -890,7 +1049,9 @@ test "View splits an insert session where another set edits" {
     defer buffer.deinit();
     var registers: Registers = .init(gpa);
     defer registers.deinit();
-    var view = try View.init(&buffer, .{ .anchor = 0, .head = 1 }, &keymap.default, &registers);
+    var state: search.Search = .{ .gpa = gpa };
+    defer state.deinit();
+    var view = try View.init(&buffer, .{ .anchor = 0, .head = 1 }, &keymap.default, &registers, &state);
     defer view.deinit();
     const agent = try buffer.addSelectionSet(.{ .anchor = 1, .head = 2 });
 
@@ -913,7 +1074,9 @@ test "View selects words and lines" {
     defer buffer.deinit();
     var registers: Registers = .init(gpa);
     defer registers.deinit();
-    var view = try View.init(&buffer, .{ .anchor = 0, .head = 1 }, &keymap.default, &registers);
+    var state: search.Search = .{ .gpa = gpa };
+    defer state.deinit();
+    var view = try View.init(&buffer, .{ .anchor = 0, .head = 1 }, &keymap.default, &registers, &state);
     defer view.deinit();
 
     try press(&view, "w");
@@ -940,7 +1103,9 @@ test "View multiplies line selection by a count" {
     defer buffer.deinit();
     var registers: Registers = .init(gpa);
     defer registers.deinit();
-    var view = try View.init(&buffer, .{ .anchor = 0, .head = 1 }, &keymap.default, &registers);
+    var state: search.Search = .{ .gpa = gpa };
+    defer state.deinit();
+    var view = try View.init(&buffer, .{ .anchor = 0, .head = 1 }, &keymap.default, &registers, &state);
     defer view.deinit();
     try press(&view, "2x");
     try expectSelections(&view, &.{.{ .anchor = 0, .head = 4 }});
@@ -976,7 +1141,9 @@ test "View yanks and pastes after and before" {
     defer buffer.deinit();
     var registers: Registers = .init(gpa);
     defer registers.deinit();
-    var view = try View.init(&buffer, .{ .anchor = 0, .head = 1 }, &keymap.default, &registers);
+    var state: search.Search = .{ .gpa = gpa };
+    defer state.deinit();
+    var view = try View.init(&buffer, .{ .anchor = 0, .head = 1 }, &keymap.default, &registers, &state);
     defer view.deinit();
 
     try press(&view, "wy");
@@ -1003,7 +1170,9 @@ test "View pastes whole lines on lines of their own" {
     defer buffer.deinit();
     var registers: Registers = .init(gpa);
     defer registers.deinit();
-    var view = try View.init(&buffer, .{ .anchor = 0, .head = 1 }, &keymap.default, &registers);
+    var state: search.Search = .{ .gpa = gpa };
+    defer state.deinit();
+    var view = try View.init(&buffer, .{ .anchor = 0, .head = 1 }, &keymap.default, &registers, &state);
     defer view.deinit();
 
     try press(&view, "xyp");
@@ -1027,8 +1196,10 @@ test "View pastes after the last line once for every cursor on it" {
     defer buffer.deinit();
     var registers: Registers = .init(gpa);
     defer registers.deinit();
+    var state: search.Search = .{ .gpa = gpa };
+    defer state.deinit();
     try setRegister(&registers, Registers.default, &.{ "x\n", "y\n" });
-    var view = try View.init(&buffer, .{ .anchor = 0, .head = 1 }, &keymap.default, &registers);
+    var view = try View.init(&buffer, .{ .anchor = 0, .head = 1 }, &keymap.default, &registers, &state);
     defer view.deinit();
     try buffer.addSelection(view.selections, .{ .anchor = 1, .head = 2 });
 
@@ -1043,7 +1214,9 @@ test "View gives each selection its own value" {
     defer buffer.deinit();
     var registers: Registers = .init(gpa);
     defer registers.deinit();
-    var view = try View.init(&buffer, .{ .anchor = 0, .head = 1 }, &keymap.default, &registers);
+    var state: search.Search = .{ .gpa = gpa };
+    defer state.deinit();
+    var view = try View.init(&buffer, .{ .anchor = 0, .head = 1 }, &keymap.default, &registers, &state);
     defer view.deinit();
     try buffer.addSelection(view.selections, .{ .anchor = 2, .head = 3 });
 
@@ -1067,8 +1240,10 @@ test "View replaces nothing at an empty selection" {
     defer buffer.deinit();
     var registers: Registers = .init(gpa);
     defer registers.deinit();
+    var state: search.Search = .{ .gpa = gpa };
+    defer state.deinit();
     try setRegister(&registers, Registers.default, &.{"x"});
-    var view = try View.init(&buffer, .point(0), &keymap.default, &registers);
+    var view = try View.init(&buffer, .point(0), &keymap.default, &registers, &state);
     defer view.deinit();
     try press(&view, "R");
     try expectText(&buffer, "");
@@ -1082,7 +1257,9 @@ test "View chooses registers and yanks what it deletes" {
     defer buffer.deinit();
     var registers: Registers = .init(gpa);
     defer registers.deinit();
-    var view = try View.init(&buffer, .{ .anchor = 0, .head = 1 }, &keymap.default, &registers);
+    var state: search.Search = .{ .gpa = gpa };
+    defer state.deinit();
+    var view = try View.init(&buffer, .{ .anchor = 0, .head = 1 }, &keymap.default, &registers, &state);
     defer view.deinit();
 
     try press(&view, "\"ayl\"ap");
@@ -1114,7 +1291,9 @@ test "View yanks with c and leaves select mode" {
     defer buffer.deinit();
     var registers: Registers = .init(gpa);
     defer registers.deinit();
-    var view = try View.init(&buffer, .{ .anchor = 0, .head = 1 }, &keymap.default, &registers);
+    var state: search.Search = .{ .gpa = gpa };
+    defer state.deinit();
+    var view = try View.init(&buffer, .{ .anchor = 0, .head = 1 }, &keymap.default, &registers, &state);
     defer view.deinit();
 
     try press(&view, "cx<esc>");
@@ -1137,9 +1316,11 @@ test "View pastes at its selections while another set follows" {
     defer buffer.deinit();
     var registers: Registers = .init(gpa);
     defer registers.deinit();
-    var user = try View.init(&buffer, .{ .anchor = 4, .head = 5 }, &keymap.default, &registers);
+    var state: search.Search = .{ .gpa = gpa };
+    defer state.deinit();
+    var user = try View.init(&buffer, .{ .anchor = 4, .head = 5 }, &keymap.default, &registers, &state);
     defer user.deinit();
-    var agent = try View.init(&buffer, .{ .anchor = 0, .head = 1 }, &keymap.default, &registers);
+    var agent = try View.init(&buffer, .{ .anchor = 0, .head = 1 }, &keymap.default, &registers, &state);
     defer agent.deinit();
     try buffer.addSelection(agent.selections, .{ .anchor = 3, .head = 4 });
 
@@ -1158,7 +1339,9 @@ test "View keeps a register when a yank fails" {
             defer buffer.deinit();
             var registers: Registers = .init(gpa);
             defer registers.deinit();
-            var view = try View.init(&buffer, .{ .anchor = 0, .head = 1 }, &keymap.default, &registers);
+            var state: search.Search = .{ .gpa = gpa };
+            defer state.deinit();
+            var view = try View.init(&buffer, .{ .anchor = 0, .head = 1 }, &keymap.default, &registers, &state);
             defer view.deinit();
             try press(&view, "wy");
             press(&view, "wy") catch |err| {

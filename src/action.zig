@@ -23,7 +23,11 @@ pub const Action = union(enum) {
     /// view's selections, and paste and replace edit the buffer there with
     /// its values.
     registers: RegisterAction,
+    /// The last literal search shared by the editor's views.
+    search: SearchAction,
 };
+
+pub const SearchAction = enum { selection, next, previous };
 
 pub const RegisterAction = union(enum) {
     /// Copy each selection's text into the register, one value each.

@@ -294,7 +294,9 @@ test "Zig syntax survives selection, soft wrap, clipping, edits and history" {
     defer buf.deinit();
     var regs = fie.register.Registers.init(gpa);
     defer regs.deinit();
-    var view = try View.init(&buf, .{ .anchor = 8, .head = 14 }, &fie.keymap.default, &regs);
+    var state: fie.search.Search = .{ .gpa = gpa };
+    defer state.deinit();
+    var view = try View.init(&buf, .{ .anchor = 8, .head = 14 }, &fie.keymap.default, &regs, &state);
     defer view.deinit();
     var vp = try Viewport.init(&buf, 0, 0);
     defer vp.deinit();
@@ -349,7 +351,9 @@ test "plain text, empty space, gutter and status share the chosen background" {
     defer buf.deinit();
     var regs = fie.register.Registers.init(gpa);
     defer regs.deinit();
-    var view = try View.init(&buf, .point(0), &fie.keymap.default, &regs);
+    var state: fie.search.Search = .{ .gpa = gpa };
+    defer state.deinit();
+    var view = try View.init(&buf, .point(0), &fie.keymap.default, &regs, &state);
     defer view.deinit();
     var vp = try Viewport.init(&buf, 0, 0);
     defer vp.deinit();
@@ -378,7 +382,9 @@ test "hybrid gutter counts document lines in insert mode, even on a continuation
     defer buf.deinit();
     var regs = fie.register.Registers.init(gpa);
     defer regs.deinit();
-    var view = try View.init(&buf, .point(18), &fie.keymap.default, &regs);
+    var state: fie.search.Search = .{ .gpa = gpa };
+    defer state.deinit();
+    var view = try View.init(&buf, .point(18), &fie.keymap.default, &regs, &state);
     defer view.deinit();
     try view.handle(.char('i'), .{});
     var vp = try Viewport.init(&buf, 0, 0);
@@ -420,7 +426,9 @@ test "wide and tab cursors, marks, selection styling and control bytes" {
     defer buf.deinit();
     var regs = fie.register.Registers.init(gpa);
     defer regs.deinit();
-    var view = try View.init(&buf, .point(0), &fie.keymap.default, &regs);
+    var state: fie.search.Search = .{ .gpa = gpa };
+    defer state.deinit();
+    var view = try View.init(&buf, .point(0), &fie.keymap.default, &regs, &state);
     defer view.deinit();
     try buf.addSelection(view.selections, .point(1));
     var vp = try Viewport.init(&buf, 0, 0);
@@ -455,7 +463,9 @@ test "small screens preserve the last text column and allow a zero-height viewpo
     defer buf.deinit();
     var regs = fie.register.Registers.init(gpa);
     defer regs.deinit();
-    var view = try View.init(&buf, .point(2), &fie.keymap.default, &regs);
+    var state: fie.search.Search = .{ .gpa = gpa };
+    defer state.deinit();
+    var view = try View.init(&buf, .point(2), &fie.keymap.default, &regs, &state);
     defer view.deinit();
     var vp = try Viewport.init(&buf, 0, 0);
     defer vp.deinit();

@@ -126,6 +126,9 @@ const yank: Action = .{ .registers = .yank };
 
 /// Bindings normal and select mode share.
 const shared: []const Binding = &.{
+    bind(.char('*'), &.{.{ .search = .selection }}),
+    bind(.char('n'), &.{.{ .search = .next }}),
+    bind(.char('N'), &.{.{ .search = .previous }}),
     // Entering insert first opens the undo step the deletion then joins.
     // `c` yanks what it deletes, as `d` does; `Alt-c` and `Alt-d` don't.
     bind(.char('c'), &.{ yank, enter(.insert), edit(.delete) }),

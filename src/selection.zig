@@ -7,6 +7,7 @@ const Range = document.Range;
 const Change = document.Change;
 const width = @import("width.zig");
 const layout = @import("layout.zig");
+const search = @import("search.zig");
 
 /// A column belongs to one kind of movement. Visual columns also depend
 /// on the text width at which the document was wrapped.
@@ -455,6 +456,40 @@ pub const Selections = struct {
         // column. So sort.
         self.sortByStart();
         self.widenAndMerge(doc);
+    }
+
+    /// Search from each block cursor, or from the start of an already
+    /// selected match so overlapping occurrences remain reachable. Since
+    /// every search wraps over the same document, either the first lookup
+    /// fails before any mutation, or every lookup succeeds.
+    pub fn selectMatches(self: *Selections, doc: *const Document, literal: *const search.Literal, direction: search.Direction, count: usize, extend: bool) error{NoMatch}!bool {
+        var wrapped = false;
+        for (self.items.items) |*sel| {
+            const range = sel.range();
+            const exact = range.end - range.start == literal.text.len and
+                (literal.find(doc, range, .forward) catch unreachable) != null;
+            const from = if (exact) range.start else sel.cursor(doc);
+            const result = literal.nth(doc, from, direction, count) orelse return error.NoMatch;
+            wrapped = wrapped or result.wrapped;
+            const match = result.range;
+            if (exact and match.start == range.start) {
+                sel.goal = null;
+            } else if (extend) {
+                // Include the far edge of the match even after wrapping
+                // across the anchor, just as when moving the block cursor.
+                const anchor = if (sel.head < sel.anchor) previousOf(doc, sel.anchor) else sel.anchor;
+                const target = if (match.start < anchor) match.start else previousOf(doc, match.end);
+                sel.* = sel.putCursor(doc, target, true);
+            } else {
+                sel.* = if (direction == .forward)
+                    .{ .anchor = match.start, .head = match.end }
+                else
+                    .{ .anchor = match.end, .head = match.start };
+            }
+        }
+        self.sortByStart();
+        self.normalize();
+        return wrapped;
     }
 
     /// Sort `items` by start, keeping the primary. A selection equal to the

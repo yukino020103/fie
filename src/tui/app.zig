@@ -30,6 +30,9 @@ pub fn run(process: std.process.Init, path: []const u8) !void {
             app.message = .{ .err = switch (err) {
                 error.UnsavedChanges => "Unsaved changes. Use :w to save or :q! to discard.",
                 error.UnknownCommand => "Unknown command. Use :w, :q, :wq or :q!",
+                error.NoPreviousSearch => "No previous search. Use * to search for the selection.",
+                error.EmptyPattern => "Cannot search for an empty selection.",
+                error.NoMatch => "No match in this file.",
                 else => @errorName(err),
             } };
             break :failed false;
@@ -74,6 +77,10 @@ const App = struct {
                     self.command.clearRetainingCapacity();
                 } else {
                     try self.editor.handle(key, .{ .text_width = width });
+                    if (view.wrapped) |dir| self.message = .{ .info = switch (dir) {
+                        .forward => "Search wrapped to beginning",
+                        .backward => "Search wrapped to end",
+                    } };
                 }
             },
             .text, .paste => |text| {

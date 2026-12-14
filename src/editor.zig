@@ -7,13 +7,14 @@ const keymap = @import("keymap.zig");
 const Keymap = keymap.Keymap;
 const Languages = @import("language.zig").Languages;
 const Registers = @import("register.zig").Registers;
+const Search = @import("search.zig").Search;
 const View = @import("view.zig").View;
 
 /// One view in an `Editor`. Ids are never reused.
 pub const ViewId = enum(u32) { _ };
 
 /// The files open in fie: one buffer per file, the views on them, the
-/// registers the views share and the languages' grammars the buffers
+/// registers and search the views share and the languages' grammars the buffers
 /// borrow. Keys go to the focused view.
 pub const Editor = struct {
     gpa: Allocator,
@@ -25,6 +26,7 @@ pub const Editor = struct {
     keymap: *const Keymap,
     languages: Languages,
     registers: Registers,
+    search: Search,
     /// By the file's absolute path: resolved, with symlinks followed, for a
     /// file that exists, and by its path made absolute for one that doesn't.
     buffers: std.StringArrayHashMapUnmanaged(*Buffer) = .empty,
@@ -42,6 +44,7 @@ pub const Editor = struct {
             .keymap = map,
             .languages = .init(gpa),
             .registers = .init(gpa),
+            .search = .{ .gpa = gpa },
         };
     }
 
@@ -58,6 +61,7 @@ pub const Editor = struct {
         }
         self.buffers.deinit(self.gpa);
         self.registers.deinit();
+        self.search.deinit();
         self.languages.deinit();
         self.* = undefined;
     }
@@ -88,7 +92,7 @@ pub const Editor = struct {
         errdefer buffer.deinit();
         const view_ptr = try self.gpa.create(View);
         errdefer self.gpa.destroy(view_ptr);
-        view_ptr.* = try View.init(buffer, .point(0), self.keymap, &self.registers);
+        view_ptr.* = try View.init(buffer, .point(0), self.keymap, &self.registers, &self.search);
 
         const id: ViewId = @fromBackingInt(@intCast(self.next_id));
         self.next_id += 1;
@@ -175,6 +179,33 @@ fn expectText(buffer: *const Buffer, expected: []const u8) !void {
     const text = try doc.slice(.{ .start = 0, .end = doc.len() }, std.testing.allocator);
     defer std.testing.allocator.free(text);
     try std.testing.expectEqualStrings(expected, text);
+}
+
+test "search survives closing its source buffer, empty patterns and missing matches" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "source", .data = "a.b a.b" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "other", .data = "axb a.b" });
+    var editor: Editor = .init(std.testing.allocator, std.testing.io, tmp.dir, &keymap.default);
+    defer editor.deinit();
+    const source = try editor.open("source");
+    try press(&editor, "v2l*");
+    const selected = editor.view(source).selectionSet().items.items[0];
+    try std.testing.expectEqual(4, selected.anchor);
+    try std.testing.expectEqual(7, selected.head);
+    try editor.close(source, false);
+
+    const empty = editor.view(try editor.open("empty"));
+    try std.testing.expectError(error.EmptyPattern, press(&editor, "*"));
+    try std.testing.expectError(error.NoMatch, press(&editor, "n"));
+    try std.testing.expect(empty.selectionSet().items.items[0].isEmpty());
+
+    const other = editor.view(try editor.open("other"));
+    try press(&editor, "n");
+    try std.testing.expectEqual(4, other.selectionSet().items.items[0].anchor);
+    try std.testing.expectEqual(7, other.selectionSet().items.items[0].head);
+    try press(&editor, "cZ<esc>");
+    try expectText(other.buffer, "axb Z");
 }
 
 test "Editor opens each file once, in its language" {

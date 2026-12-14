@@ -30,6 +30,9 @@ A missing file starts empty and is created on the first write.
 - Press `i` to insert, `Esc` for normal mode, `v` to select. Move with
   `h`/`j`/`k`/`l` or the arrows. See [view behavior](#current-view-behavior)
   for logical and visual movement. `u` undoes and `U` redoes.
+- `*` [searches for the primary selection](#literal-search), `n` repeats
+  and `N` reverses once. For example, `v2l*` finds the next occurrence of
+  three characters, and `3n` moves three matches further.
 - In normal or select mode, `:` opens the command prompt. `Enter` runs
   the command, Backspace removes a character and `Esc` cancels. `:w`
   writes, `:q` quits unless there are unsaved changes, `:wq` writes
@@ -168,7 +171,25 @@ forward or last backward match wholly inside a half-open byte range, or
 `null`. Matching is exact and case-sensitive, including across line and
 rope leaf boundaries. Searches borrow chunks without copying the document
 or allocating. Matching takes linear byte comparisons plus one rope lookup
-per visited chunk. Wrapping and interactive search are not part of the matcher.
+per visited chunk.
+
+- **`*` remembers the primary selection literally and jumps forward.** A
+  single character stays a single character. The editor shares the pattern
+  between views, independently of registers. An empty selection or a
+  failed allocation leaves the previous search intact.
+- **`n` repeats the search, `N` reverses it once.** In normal mode the
+  whole match is selected, pointing in the search direction. In select
+  mode `n` and `N` extend from the anchor through the match. In insert
+  mode all three keys type their characters.
+- **Counts include overlapping matches.** Search orders matches by start
+  byte, starting strictly beyond the current match's start or, for other
+  selections, the block cursor. Each selection searches independently.
+  Results are sorted and merged like other [motions](#current-selection-behavior).
+  Searching doesn't edit text or add undo steps.
+- **Search wraps at either end of the file** and reports the wrap in the
+  status line. A full cycle counts the matches so even very large counts
+  need at most one more pass per selection. With no match, the selections
+  stay unchanged.
 
 ## Current highlight ids
 
@@ -631,7 +652,7 @@ the keys are in [src/keymap.zig](src/keymap.zig) and actions in
   bound adds to a count, and `0` only continues one. Each action decides
   what a count means: moves by characters, lines or words and line
   selection multiply by it, `gg` takes it as the line to go to, undo and
-  redo repeat, other actions ignore it.
+  redo repeat, and [searches](#literal-search) count occurrences.
 - **Unbound keys.** In insert mode, an unbound character without Ctrl or
   Alt is typed. Any other unbound key cancels a count, prefix or register
   and does nothing else.
@@ -668,7 +689,7 @@ The implementation and tests live together in
 [src/editor.zig](src/editor.zig).
 
 - **An `Editor` owns the open files.** It holds one buffer per file, the
-  views on them, the registers the views share and the languages' grammars.
+  views on them, shared registers and search state, and language grammars.
   It borrows the I/O, the directory paths are relative to, and the keymap.
   It must stay in place after `init`, since its views point into it.
 - **A file is opened once.** Files go by their absolute path: resolved,
