@@ -302,15 +302,18 @@ The implementation and tests live together in
   gives the last line. Without extending, the result is a cursor on the
   target. Extending keeps the anchor's character selected: when the head
   crosses the anchor, the anchor moves to the other side of its character.
-- **Moving up and down keeps a goal column,** as Helix does. `up` and
-  `down` move a count of lines, stopping at the first and last line, onto
-  the character covering the goal column, or onto the line break of a
-  shorter line. The first such move sets the goal from the block cursor's
-  column, measured with the buffer's tab width, and the next ones keep it,
-  so the cursor returns to that column past shorter lines. Flipping and
-  widening keep the goal; any other motion or transform, mapping through
-  an edit, and merging drop it. Extending onto an empty last line leaves
-  the selection as it is.
+- **Vertical motions count document lines or visual rows.** `up` and
+  `down` measure columns from the start of the document line, landing
+  on its line break if it is too short. `visual_up` and `visual_down`
+  follow [wrapped rows](#current-text-layout-behavior), including hanging
+  indentation. A count stops at the first or last row. If there is no
+  visual row in the requested direction, the selection stays as it is.
+  Neither kind of motion extends onto an empty final document line.
+- **Each selection keeps a goal column** so a vertical motion returns to
+  that column past shorter rows. Switching between logical and visual
+  movement, or changing the text width for visual movement, sets a new
+  goal from the block cursor's current column. Flipping and widening keep
+  the goal; other motions, mapping through an edit and merging drop it.
 - **Word motions select what they move over,** as Helix's do: to the next
   word's start, the next word's end, or back to a word's start, a count of
   times, stopping at either end of the text. A word boundary is where the
@@ -488,6 +491,12 @@ the keys are in [src/keymap.zig](src/keymap.zig) and actions in
   undoes at once; `Ctrl-s` in insert mode closes the step and opens another.
   Undo restores the selections as they were when the step's first edit
   was made.
+- **`j` and `k` move by document line; `Alt-j` and `Alt-k` by visual row.**
+  Both take counts in normal and select modes and extend in select mode.
+  Down and Up move by visual row in all three modes. The caller supplies
+  the available text columns after the gutter as `action.Context.text_width`
+  with each key. With no layout (`.{}` or width zero), visual motions
+  return `LayoutUnavailable`; logical motions still work.
 - **Insert mode types at each block cursor,** as Helix does; Backspace
   deletes the character before it, and the arrows move it. The keys into
   insert mode place the cursors first: `i` turns each selection backward,

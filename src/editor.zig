@@ -2,6 +2,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Buffer = @import("buffer.zig").Buffer;
 const Key = @import("key.zig").Key;
+const Context = @import("action.zig").Context;
 const keymap = @import("keymap.zig");
 const Keymap = keymap.Keymap;
 const Languages = @import("language.zig").Languages;
@@ -136,8 +137,8 @@ pub const Editor = struct {
     }
 
     /// Pass `key` to the focused view; with none, nothing happens.
-    pub fn handle(self: *Editor, key: Key) !void {
-        if (self.focused) |id| try self.view(id).handle(key);
+    pub fn handle(self: *Editor, key: Key, context: Context) !void {
+        if (self.focused) |id| try self.view(id).handle(key, context);
     }
 
     /// The absolute path the editor knows the file at `path` by.
@@ -159,11 +160,11 @@ fn press(editor: *Editor, keys: []const u8) !void {
     var index: usize = 0;
     while (index < keys.len) {
         if (std.mem.startsWith(u8, keys[index..], "<esc>")) {
-            try editor.handle(.{ .code = .escape });
+            try editor.handle(.{ .code = .escape }, .{});
             index += "<esc>".len;
         } else {
             const len = try std.unicode.utf8ByteSequenceLength(keys[index]);
-            try editor.handle(.char(try std.unicode.utf8Decode(keys[index .. index + len])));
+            try editor.handle(.char(try std.unicode.utf8Decode(keys[index .. index + len])), .{});
             index += len;
         }
     }
@@ -201,6 +202,25 @@ test "Editor opens each file once, in its language" {
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "b.zig", .data = "" });
     const b = try editor.open("b.zig");
     try std.testing.expectEqual(editor.view(a).buffer.syntax.?.grammar, editor.view(b).buffer.syntax.?.grammar);
+}
+
+test "headless visual keys fail without falling back or leaking the count to the next motion" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "text", .data = "abcdefghij\nxyz\nend" });
+    var editor: Editor = .init(std.testing.allocator, std.testing.io, tmp.dir, &keymap.default);
+    defer editor.deinit();
+    const view_ptr = editor.view(try editor.open("text"));
+    const doc = &view_ptr.buffer.document;
+
+    try editor.handle(.char('2'), .{});
+    try std.testing.expectError(error.LayoutUnavailable, editor.handle(.altChar('j'), .{}));
+    try std.testing.expectEqual(0, view_ptr.selectionSet().items.items[0].cursor(doc));
+    try editor.handle(.char('j'), .{});
+    try std.testing.expectEqual(11, view_ptr.selectionSet().items.items[0].cursor(doc));
+    try std.testing.expectError(error.LayoutUnavailable, editor.handle(.{ .code = .up }, .{}));
+    try editor.handle(.{ .code = .up }, .{ .text_width = 8 });
+    try std.testing.expectEqual(8, view_ptr.selectionSet().items.items[0].cursor(doc));
 }
 
 test "Editor sends keys to the focused view and saves its file" {

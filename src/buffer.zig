@@ -254,9 +254,13 @@ pub const Buffer = struct {
     }
 
     /// Apply `selection_transform` to the selection set `id` alone; the
-    /// text, the history and every other set stay as they are.
-    pub fn select(self: *Buffer, id: SelectionSetId, selection_transform: SelectionTransform) void {
-        selection_transform.apply(&self.document, self.tab_width, &self.selection_sets.getPtr(id).?.selections);
+    /// text, the history and every other set stay as they are. Only visual
+    /// motions need a nonzero `text_width`.
+    pub fn select(self: *Buffer, id: SelectionSetId, selection_transform: SelectionTransform, text_width: usize) void {
+        selection_transform.apply(&self.document, .{
+            .width = text_width,
+            .tab_width = self.tab_width,
+        }, &self.selection_sets.getPtr(id).?.selections);
     }
 
     /// Replace `out` with the highlights in `range`, as `Syntax.highlights`
@@ -428,7 +432,7 @@ test "Buffer moves one selection set and edits text without a language" {
     const watcher = try buffer.addSelectionSet(.{ .anchor = 2, .head = 3 });
 
     // Moving changes no text, and only its own set.
-    buffer.select(mover, .{ .move = .{ .motion = .{ .right = 1 }, .extend = false } });
+    buffer.select(mover, .{ .move = .{ .motion = .{ .right = 1 }, .extend = false } }, 0);
     try std.testing.expectEqual(0, buffer.document.version);
     try std.testing.expectEqual(0, buffer.history.entries.items.len);
     try expectSelections(buffer.selectionSet(mover), &.{.{ .anchor = 1, .head = 2 }});

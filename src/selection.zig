@@ -6,6 +6,14 @@ const ByteOffset = document.ByteOffset;
 const Range = document.Range;
 const Change = document.Change;
 const width = @import("width.zig");
+const layout = @import("layout.zig");
+
+/// A column belongs to one kind of movement. Visual columns also depend
+/// on the text width at which the document was wrapped.
+pub const Goal = union(enum) {
+    logical: u32,
+    visual: struct { column: u32, width: usize },
+};
 
 /// A selection between two byte offsets, each at a code-point boundary of
 /// its document. `anchor` stays where the selection started and `head` moves.
@@ -14,12 +22,9 @@ const width = @import("width.zig");
 pub const Selection = struct {
     anchor: ByteOffset,
     head: ByteOffset,
-    /// The column a move up or down aims for, as Helix keeps it: the first
-    /// such move sets it from the block cursor's column, and the next ones
-    /// keep it, so the cursor returns to it past shorter lines. `flip` and
-    /// widening keep it; every other way of making a selection, mapping it
-    /// through an edit or merging it included, leaves it null.
-    goal: ?u32 = null,
+    /// Consecutive vertical moves keep their goal past short rows. Flipping
+    /// and widening keep it; other motions, edits and merges drop it.
+    goal: ?Goal = null,
 
     /// The empty selection at `offset`.
     pub fn point(offset: ByteOffset) Selection {
@@ -61,11 +66,13 @@ pub const Selection = struct {
     /// Move the block cursor by `motion`; see `putCursor` for `extend`. A
     /// word motion without `extend` selects what it moved over; with
     /// `extend`, the block cursor goes to that selection's block cursor.
-    /// Moves up and down measure columns with `tab_width`.
-    pub fn move(self: Selection, doc: *const Document, tab_width: u8, motion: Motion, extend: bool) Selection {
+    /// Only visual motions require a positive text width.
+    pub fn move(self: Selection, doc: *const Document, options: layout.Options, motion: Motion, extend: bool) Selection {
         switch (motion) {
-            .up => |count| return self.moveVertically(doc, tab_width, .up, count, extend),
-            .down => |count| return self.moveVertically(doc, tab_width, .down, count, extend),
+            .up => |count| return self.moveVertically(doc, options.tab_width, .up, count, extend),
+            .down => |count| return self.moveVertically(doc, options.tab_width, .down, count, extend),
+            .visual_up => |count| return self.moveVisually(doc, options, .up, count, extend),
+            .visual_down => |count| return self.moveVisually(doc, options, .down, count, extend),
             else => {},
         }
         const word: ?Selection = switch (motion) {
@@ -120,11 +127,13 @@ pub const Selection = struct {
     /// block cursor's own column when there is no goal yet; on a shorter
     /// line, onto its line break. The result keeps that goal. As in Helix,
     /// extending onto an empty last line leaves the selection as it is.
-    fn moveVertically(self: Selection, doc: *const Document, tab_width: u8, direction: enum { up, down }, count: usize, extend: bool) Selection {
+    fn moveVertically(self: Selection, doc: *const Document, tab_width: u8, direction: layout.Direction, count: usize, extend: bool) Selection {
         // Selections hold valid offsets, so the document lookups can't fail.
         const from = self.cursor(doc);
-        const goal = self.goal orelse
-            std.math.cast(u32, width.column(doc, from, tab_width) catch unreachable) orelse std.math.maxInt(u32);
+        const goal = if (self.goal != null and self.goal.? == .logical)
+            self.goal.?.logical
+        else
+            goalColumn(width.column(doc, from, tab_width) catch unreachable);
         const row = (doc.offsetToPoint(from) catch unreachable).row;
         const target_row = switch (direction) {
             .up => row -| count,
@@ -133,8 +142,30 @@ pub const Selection = struct {
         const line = doc.lineAt(doc.pointToOffset(.{ .row = target_row, .column = 0 }) catch unreachable) catch unreachable;
         if (extend and line.start == doc.len()) return self;
         var moved = self.putCursor(doc, width.offsetAtColumn(doc, line, goal, tab_width), extend);
-        moved.goal = goal;
+        moved.goal = .{ .logical = goal };
         return moved;
+    }
+
+    fn moveVisually(self: Selection, doc: *const Document, options: layout.Options, direction: layout.Direction, count: usize, extend: bool) Selection {
+        const from = self.cursor(doc);
+        const row = layout.moveRows(doc, from, direction, count, options).visual;
+        // A clamped move within the same row must not reposition the cursor
+        // horizontally or collapse an existing selection.
+        if (from >= row.range.start and (from < row.range.end or (row.last and from == row.range.end))) return self;
+        if (extend and !row.continuation and row.range.start == doc.len()) return self;
+
+        const goal = if (self.goal != null and self.goal.? == .visual and self.goal.?.visual.width == options.width)
+            self.goal.?.visual.column
+        else
+            goalColumn(layout.position(doc, doc.lineAt(from) catch unreachable, from, options).column);
+        const target = layout.offsetAtColumn(doc, row, goal, options);
+        var moved = self.putCursor(doc, target, extend);
+        moved.goal = .{ .visual = .{ .column = goal, .width = options.width } };
+        return moved;
+    }
+
+    fn goalColumn(column: usize) u32 {
+        return std.math.cast(u32, column) orelse std.math.maxInt(u32);
     }
 
     /// The whole lines `self` touches, line breaks included, pointing
@@ -193,8 +224,8 @@ pub const Selection = struct {
 /// goes to the line's line break, or to the end of the text on a last line
 /// without one. The word motions repeat a count of times and stop early at
 /// either end of the text; see `wordStep`. A long word runs words and
-/// punctuation together. `up` and `down` move a count of lines, keeping the
-/// goal column; see `Selection.goal`. `line_number` goes to the start of a
+/// punctuation together. `up` and `down` count document lines, `visual_up`
+/// and `visual_down` count wrapped rows. `line_number` goes to the start of a
 /// line counted from 1, where 0 is the first line too, and `last_line` to
 /// the start of the last line. Both stop on the last line that holds
 /// something, as Helix does: an empty line after a final line break is never
@@ -204,6 +235,8 @@ pub const Motion = union(enum) {
     right: usize,
     up: usize,
     down: usize,
+    visual_up: usize,
+    visual_down: usize,
     line_start,
     line_end,
     first_non_blank,
@@ -404,8 +437,8 @@ pub const Selections = struct {
     }
 
     /// Move every selection by `motion` and merge the ones that meet.
-    pub fn move(self: *Selections, doc: *const Document, tab_width: u8, motion: Motion, extend: bool) void {
-        for (self.items.items) |*selection| selection.* = selection.move(doc, tab_width, motion, extend);
+    pub fn move(self: *Selections, doc: *const Document, options: layout.Options, motion: Motion, extend: bool) void {
+        for (self.items.items) |*selection| selection.* = selection.move(doc, options, motion, extend);
         // Left, right and line motions keep starts in order. A word motion
         // leaves a selection whose head is already at the end of the text,
         // or for a backward motion at its start, where it is, and can move
@@ -590,11 +623,13 @@ fn expectSelections(selections: Selections, expected: []const Selection, primary
     try std.testing.expectEqual(primary, selections.primary);
 }
 
+const headless: layout.Options = .{ .width = 0, .tab_width = width.default_tab_width };
+
 /// Start one selection at `start` in `doc`, apply `motion`, and compare.
 fn expectMove(doc: *const Document, start: Selection, motion: Motion, extend: bool, expected: Selection) !void {
     var selections = try Selections.init(std.testing.allocator, doc, start);
     defer selections.deinit(std.testing.allocator);
-    selections.move(doc, width.default_tab_width, motion, extend);
+    selections.move(doc, headless, motion, extend);
     try expectSelections(selections, &.{expected}, 0);
 }
 
@@ -729,7 +764,7 @@ test "Selections merge what a motion brings together" {
     try cursors.add(gpa, &doc, .point(2));
     try cursors.add(gpa, &doc, .point(5));
     try expectSelections(cursors, &.{ .{ .anchor = 1, .head = 2 }, .{ .anchor = 2, .head = 3 }, .{ .anchor = 5, .head = 6 } }, 2);
-    cursors.move(&doc, width.default_tab_width, .line_start, false);
+    cursors.move(&doc, headless, .line_start, false);
     try expectSelections(cursors, &.{ .{ .anchor = 0, .head = 1 }, .{ .anchor = 4, .head = 5 } }, 1);
 }
 
@@ -832,7 +867,7 @@ test "Selections merge overlapping selections when added" {
 fn expectMoves(doc: *const Document, from: Selection, motion: Motion, expected: []const Selection) !void {
     var at = from;
     for (expected) |next| {
-        at = at.move(doc, width.default_tab_width, motion, false);
+        at = at.move(doc, headless, motion, false);
         try std.testing.expectEqual(next, at);
     }
 }
@@ -851,7 +886,7 @@ test "Selection moves by words" {
         .{ .anchor = 9, .head = 12 }, .{ .anchor = 13, .head = 16 }, .{ .anchor = 13, .head = 16 },
     });
     // A count takes that many steps.
-    try std.testing.expectEqual(Selection{ .anchor = 4, .head = 9 }, on_f.move(&doc, width.default_tab_width, .{ .next_word_start = 3 }, false));
+    try std.testing.expectEqual(Selection{ .anchor = 4, .head = 9 }, on_f.move(&doc, headless, .{ .next_word_start = 3 }, false));
     // `e` selects to a word's end, taking any whitespace before the word.
     try expectMoves(&doc, on_f, .{ .next_word_end = 1 }, &.{
         .{ .anchor = 0, .head = 3 },  .{ .anchor = 3, .head = 4 },   .{ .anchor = 4, .head = 7 },
@@ -862,19 +897,19 @@ test "Selection moves by words" {
         .{ .anchor = 12, .head = 9 }, .{ .anchor = 9, .head = 4 },
     });
     // Long words run words and punctuation together.
-    try std.testing.expectEqual(Selection{ .anchor = 0, .head = 9 }, on_f.move(&doc, width.default_tab_width, .{ .next_long_word_start = 1 }, false));
-    try std.testing.expectEqual(Selection{ .anchor = 0, .head = 7 }, on_f.move(&doc, width.default_tab_width, .{ .next_long_word_end = 1 }, false));
-    try std.testing.expectEqual(Selection{ .anchor = 9, .head = 0 }, (Selection{ .anchor = 12, .head = 9 }).move(&doc, width.default_tab_width, .{ .previous_long_word_start = 1 }, false));
+    try std.testing.expectEqual(Selection{ .anchor = 0, .head = 9 }, on_f.move(&doc, headless, .{ .next_long_word_start = 1 }, false));
+    try std.testing.expectEqual(Selection{ .anchor = 0, .head = 7 }, on_f.move(&doc, headless, .{ .next_long_word_end = 1 }, false));
+    try std.testing.expectEqual(Selection{ .anchor = 9, .head = 0 }, (Selection{ .anchor = 12, .head = 9 }).move(&doc, headless, .{ .previous_long_word_start = 1 }, false));
 }
 
 test "Selection classes characters outside ASCII as word characters" {
     var cjk = try Document.init("日本語 ok", std.testing.allocator);
     defer cjk.deinit();
-    try std.testing.expectEqual(Selection{ .anchor = 0, .head = 10 }, (Selection{ .anchor = 0, .head = 3 }).move(&cjk, width.default_tab_width, .{ .next_word_start = 1 }, false));
+    try std.testing.expectEqual(Selection{ .anchor = 0, .head = 10 }, (Selection{ .anchor = 0, .head = 3 }).move(&cjk, headless, .{ .next_word_start = 1 }, false));
     // "é" is a word and "-" punctuation, so they meet at a boundary.
     var accent = try Document.init("é-x", std.testing.allocator);
     defer accent.deinit();
-    try std.testing.expectEqual(Selection{ .anchor = 2, .head = 3 }, (Selection{ .anchor = 0, .head = 2 }).move(&accent, width.default_tab_width, .{ .next_word_start = 1 }, false));
+    try std.testing.expectEqual(Selection{ .anchor = 2, .head = 3 }, (Selection{ .anchor = 0, .head = 2 }).move(&accent, headless, .{ .next_word_start = 1 }, false));
     // CR is whitespace before the line break, not part of it.
     var crlf = try Document.init("a\r\nb", std.testing.allocator);
     defer crlf.deinit();
@@ -886,11 +921,11 @@ test "Selection classes characters outside ASCII as word characters" {
 test "Selection extends by words keeping the anchor's character" {
     var doc = try Document.init("foo.bar  baz", std.testing.allocator);
     defer doc.deinit();
-    const once = (Selection{ .anchor = 0, .head = 1 }).move(&doc, width.default_tab_width, .{ .next_word_start = 1 }, true);
+    const once = (Selection{ .anchor = 0, .head = 1 }).move(&doc, headless, .{ .next_word_start = 1 }, true);
     try std.testing.expectEqual(Selection{ .anchor = 0, .head = 3 }, once);
-    try std.testing.expectEqual(Selection{ .anchor = 0, .head = 4 }, once.move(&doc, width.default_tab_width, .{ .next_word_start = 1 }, true));
+    try std.testing.expectEqual(Selection{ .anchor = 0, .head = 4 }, once.move(&doc, headless, .{ .next_word_start = 1 }, true));
     // Extending back from "b" over "." crosses the anchor and keeps "b".
-    try std.testing.expectEqual(Selection{ .anchor = 5, .head = 3 }, (Selection{ .anchor = 4, .head = 5 }).move(&doc, width.default_tab_width, .{ .previous_word_start = 1 }, true));
+    try std.testing.expectEqual(Selection{ .anchor = 5, .head = 3 }, (Selection{ .anchor = 4, .head = 5 }).move(&doc, headless, .{ .previous_word_start = 1 }, true));
 }
 
 test "Selection selects whole lines" {
@@ -923,7 +958,7 @@ test "Selections merge cursors a word motion brings together" {
     var selections = try Selections.init(gpa, &doc, .{ .anchor = 0, .head = 1 });
     defer selections.deinit(gpa);
     try selections.add(gpa, &doc, .{ .anchor = 1, .head = 2 });
-    selections.move(&doc, width.default_tab_width, .{ .next_word_start = 1 }, false);
+    selections.move(&doc, headless, .{ .next_word_start = 1 }, false);
     try expectSelections(selections, &.{.{ .anchor = 0, .head = 4 }}, 0);
 }
 
@@ -936,7 +971,7 @@ test "Selections sort what a word motion moves past a selection at the end" {
     var selections = try Selections.init(gpa, &doc, .{ .anchor = 0, .head = 1 });
     defer selections.deinit(gpa);
     try selections.add(gpa, &doc, .{ .anchor = 1, .head = 5 });
-    selections.move(&doc, width.default_tab_width, .{ .next_word_start = 2 }, false);
+    selections.move(&doc, headless, .{ .next_word_start = 2 }, false);
     try expectSelections(selections, &.{.{ .anchor = 1, .head = 5 }}, 0);
 }
 
@@ -959,30 +994,70 @@ test "Selections move up and down, keeping the goal column" {
     // after "hi" at 19, and '5' at 25.
     var doc = try Document.init("ab\tcd\n日本語x\nhi\n0123456789", gpa);
     defer doc.deinit();
-    const tab = width.default_tab_width;
 
     // From 'd', at column 5: onto 語, which covers columns 4 and 5, the
     // short line's line break, and '5'; then back the same way.
     const on_d: Selection = .{ .anchor = 4, .head = 5 };
-    try expectMove(&doc, on_d, .{ .down = 1 }, false, .{ .anchor = 12, .head = 15, .goal = 5 });
-    const on_break: Selection = .{ .anchor = 19, .head = 20, .goal = 5 };
-    try expectMove(&doc, .{ .anchor = 12, .head = 15, .goal = 5 }, .{ .down = 1 }, false, on_break);
-    try expectMove(&doc, on_break, .{ .down = 1 }, false, .{ .anchor = 25, .head = 26, .goal = 5 });
-    try expectMove(&doc, .{ .anchor = 25, .head = 26, .goal = 5 }, .{ .up = 1 }, false, on_break);
-    try expectMove(&doc, on_break, .{ .up = 1 }, false, .{ .anchor = 12, .head = 15, .goal = 5 });
-    try expectMove(&doc, .{ .anchor = 12, .head = 15, .goal = 5 }, .{ .up = 1 }, false, .{ .anchor = 4, .head = 5, .goal = 5 });
+    try expectMove(&doc, on_d, .{ .down = 1 }, false, .{ .anchor = 12, .head = 15, .goal = .{ .logical = 5 } });
+    const on_break: Selection = .{ .anchor = 19, .head = 20, .goal = .{ .logical = 5 } };
+    try expectMove(&doc, .{ .anchor = 12, .head = 15, .goal = .{ .logical = 5 } }, .{ .down = 1 }, false, on_break);
+    try expectMove(&doc, on_break, .{ .down = 1 }, false, .{ .anchor = 25, .head = 26, .goal = .{ .logical = 5 } });
+    try expectMove(&doc, .{ .anchor = 25, .head = 26, .goal = .{ .logical = 5 } }, .{ .up = 1 }, false, on_break);
+    try expectMove(&doc, on_break, .{ .up = 1 }, false, .{ .anchor = 12, .head = 15, .goal = .{ .logical = 5 } });
+    try expectMove(&doc, .{ .anchor = 12, .head = 15, .goal = .{ .logical = 5 } }, .{ .up = 1 }, false, .{ .anchor = 4, .head = 5, .goal = .{ .logical = 5 } });
     // A count moves that many lines, and stops at the first and last line.
     try expectMove(&doc, on_d, .{ .down = 2 }, false, on_break);
-    try expectMove(&doc, on_d, .{ .down = 9 }, false, .{ .anchor = 25, .head = 26, .goal = 5 });
-    try expectMove(&doc, on_d, .{ .up = 1 }, false, .{ .anchor = 4, .head = 5, .goal = 5 });
+    try expectMove(&doc, on_d, .{ .down = 9 }, false, .{ .anchor = 25, .head = 26, .goal = .{ .logical = 5 } });
+    try expectMove(&doc, on_d, .{ .up = 1 }, false, .{ .anchor = 4, .head = 5, .goal = .{ .logical = 5 } });
 
     // Another motion drops the goal: from 'i', at column 1, `j` lands on
     // '1', not on '5'.
-    const on_i = on_break.move(&doc, tab, .{ .left = 1 }, false);
+    const on_i = on_break.move(&doc, headless, .{ .left = 1 }, false);
     try std.testing.expectEqual(Selection.point(18), on_i);
-    try expectMove(&doc, .{ .anchor = 18, .head = 19 }, .{ .down = 1 }, false, .{ .anchor = 21, .head = 22, .goal = 1 });
+    try expectMove(&doc, .{ .anchor = 18, .head = 19 }, .{ .down = 1 }, false, .{ .anchor = 21, .head = 22, .goal = .{ .logical = 1 } });
     // Flipping keeps it.
-    try std.testing.expectEqual(@as(?u32, 5), on_break.flip().goal);
+    try std.testing.expectEqual(on_break.goal, on_break.flip().goal);
+}
+
+test "visual movement keeps independent goals across indentation, a tab and a wide character until cursors merge" {
+    const gpa = std.testing.allocator;
+    var doc = try Document.init("abcdefghijk\t日x\nend", gpa);
+    defer doc.deinit();
+    const options: layout.Options = .{ .width = 11, .tab_width = 4 };
+    var cursors = try Selections.init(gpa, &doc, .point(2));
+    defer cursors.deinit(gpa);
+    try cursors.add(gpa, &doc, .point(9));
+
+    // On the continuation the tab covers 4..8 and 日 covers 8..10.
+    // Goal 2 is inside the virtual indentation; 9 is inside 日.
+    cursors.move(&doc, options, .{ .visual_down = 1 }, false);
+    const items = cursors.items.items;
+    try std.testing.expectEqual(Selection{ .anchor = 11, .head = 12, .goal = .{ .visual = .{ .column = 2, .width = 11 } } }, items[0]);
+    try std.testing.expectEqual(Selection{ .anchor = 12, .head = 15, .goal = .{ .visual = .{ .column = 9, .width = 11 } } }, items[1]);
+    cursors.move(&doc, options, .{ .visual_up = 1 }, false);
+    try std.testing.expectEqual(2, items[0].cursor(&doc));
+    try std.testing.expectEqual(9, items[1].cursor(&doc));
+
+    // The continuation fills the row exactly. Both land on the LF alone.
+    cursors.move(&doc, options, .{ .visual_down = 2 }, false);
+    try expectSelections(cursors, &.{.{ .anchor = 16, .head = 17 }}, 0);
+}
+
+test "visual movement clamps counts and leaves selections alone at document boundaries" {
+    var doc = try Document.init("abc\n", std.testing.allocator);
+    defer doc.deinit();
+    const options: layout.Options = .{ .width = 3, .tab_width = 4 };
+    const first: Selection = .{ .anchor = 0, .head = 2 };
+    try std.testing.expectEqual(first, first.move(&doc, options, .{ .visual_up = 1 }, false));
+
+    const line_break = first.move(&doc, options, .{ .visual_down = 1 }, true);
+    try std.testing.expectEqual(Range{ .start = 0, .end = 4 }, line_break.range());
+    try std.testing.expectEqual(line_break, line_break.move(&doc, options, .{ .visual_down = 1 }, true));
+    const end = first.move(&doc, options, .{ .visual_down = std.math.maxInt(usize) }, false);
+    try std.testing.expectEqual(doc.len(), end.cursor(&doc));
+    try std.testing.expectEqual(end, end.move(&doc, options, .{ .visual_down = 1 }, false));
+    const back = end.move(&doc, options, .{ .visual_up = 10 }, false);
+    try std.testing.expectEqual(1, back.cursor(&doc));
 }
 
 test "Selections extend up and down" {
@@ -991,44 +1066,43 @@ test "Selections extend up and down" {
     defer doc.deinit();
     // From 'e' up onto 'b': the head crosses the anchor, which moves past
     // 'e' to keep it selected. Back down, the selection is 'e' again.
-    const up = (Selection{ .anchor = 5, .head = 6 }).move(&doc, width.default_tab_width, .{ .up = 1 }, true);
-    try std.testing.expectEqual(Selection{ .anchor = 6, .head = 1, .goal = 1 }, up);
-    try expectMove(&doc, up, .{ .down = 1 }, true, .{ .anchor = 6, .head = 5, .goal = 1 });
+    const up = (Selection{ .anchor = 5, .head = 6 }).move(&doc, headless, .{ .up = 1 }, true);
+    try std.testing.expectEqual(Selection{ .anchor = 6, .head = 1, .goal = .{ .logical = 1 } }, up);
+    try expectMove(&doc, up, .{ .down = 1 }, true, .{ .anchor = 6, .head = 5, .goal = .{ .logical = 1 } });
 
     // As in Helix, extending onto an empty last line leaves the selection
     // as it is; moving onto it puts the cursor at the end of the text.
     var ends = try Document.init("ab\n", gpa);
     defer ends.deinit();
     try expectMove(&ends, .{ .anchor = 0, .head = 1 }, .{ .down = 1 }, true, .{ .anchor = 0, .head = 1 });
-    try expectMove(&ends, .{ .anchor = 0, .head = 1 }, .{ .down = 1 }, false, .{ .anchor = 3, .head = 3, .goal = 0 });
+    try expectMove(&ends, .{ .anchor = 0, .head = 1 }, .{ .down = 1 }, false, .{ .anchor = 3, .head = 3, .goal = .{ .logical = 0 } });
 }
 
 test "Selections forget the goal column on merging and on edits" {
     const gpa = std.testing.allocator;
     var doc = try Document.init("abcdef\nhi\nabcdef", gpa);
     defer doc.deinit();
-    const tab = width.default_tab_width;
     // Cursors on 'e' and 'f' both land on the line break after "hi" and
     // merge; the merged cursor has no goal, so `k` takes its column, 2.
     var merging = try Selections.init(gpa, &doc, .{ .anchor = 4, .head = 5 });
     defer merging.deinit(gpa);
     try merging.add(gpa, &doc, .{ .anchor = 5, .head = 6 });
-    merging.move(&doc, tab, .{ .down = 1 }, false);
+    merging.move(&doc, headless, .{ .down = 1 }, false);
     try expectSelections(merging, &.{.{ .anchor = 9, .head = 10 }}, 0);
-    merging.move(&doc, tab, .{ .up = 1 }, false);
-    try expectSelections(merging, &.{.{ .anchor = 2, .head = 3, .goal = 2 }}, 0);
+    merging.move(&doc, headless, .{ .up = 1 }, false);
+    try expectSelections(merging, &.{.{ .anchor = 2, .head = 3, .goal = .{ .logical = 2 } }}, 0);
 
     // An edit drops the goal too: after "X" goes in at the start, `j` from
     // the line break takes its column, 2, and lands on 'c', not on 'f'.
     var editing = try Selections.init(gpa, &doc, .{ .anchor = 5, .head = 6 });
     defer editing.deinit(gpa);
-    editing.move(&doc, tab, .{ .down = 1 }, false);
-    try expectSelections(editing, &.{.{ .anchor = 9, .head = 10, .goal = 5 }}, 0);
+    editing.move(&doc, headless, .{ .down = 1 }, false);
+    try expectSelections(editing, &.{.{ .anchor = 9, .head = 10, .goal = .{ .logical = 5 } }}, 0);
     const change = (try doc.insert(0, "X")).?;
     editing.map(&doc, &.{change});
     try expectSelections(editing, &.{.{ .anchor = 10, .head = 11 }}, 0);
-    editing.move(&doc, tab, .{ .down = 1 }, false);
-    try expectSelections(editing, &.{.{ .anchor = 13, .head = 14, .goal = 2 }}, 0);
+    editing.move(&doc, headless, .{ .down = 1 }, false);
+    try expectSelections(editing, &.{.{ .anchor = 13, .head = 14, .goal = .{ .logical = 2 } }}, 0);
 }
 
 test "Selections go to a line's start by number, or to the last line" {
@@ -1037,7 +1111,7 @@ test "Selections go to a line's start by number, or to the last line" {
     // line break; 'x' on the third line is at 42.
     var doc = try Document.init("fn main() void {\n    const x = 1;\n    _ = x;\n}\n", gpa);
     defer doc.deinit();
-    const on_x: Selection = .{ .anchor = 42, .head = 43, .goal = 5 };
+    const on_x: Selection = .{ .anchor = 42, .head = 43, .goal = .{ .logical = 5 } };
 
     // At the line's start, not its first non-blank; the goal goes.
     try expectMove(&doc, on_x, .{ .line_number = 1 }, false, .{ .anchor = 0, .head = 1 });
@@ -1053,7 +1127,7 @@ test "Selections go to a line's start by number, or to the last line" {
     var cursors = try Selections.init(gpa, &doc, .{ .anchor = 21, .head = 22 });
     defer cursors.deinit(gpa);
     try cursors.add(gpa, &doc, on_x);
-    cursors.move(&doc, width.default_tab_width, .{ .line_number = 1 }, false);
+    cursors.move(&doc, headless, .{ .line_number = 1 }, false);
     try expectSelections(cursors, &.{.{ .anchor = 0, .head = 1 }}, 0);
 
     // Without a final line break the last line is a target; in an empty

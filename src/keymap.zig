@@ -82,9 +82,11 @@ fn motions(comptime extend: bool) []const Binding {
         bind(.char('l'), move(.{ .right = 1 }, extend)),
         bind(right, move(.{ .right = 1 }, extend)),
         bind(.char('j'), move(.{ .down = 1 }, extend)),
-        bind(down, move(.{ .down = 1 }, extend)),
         bind(.char('k'), move(.{ .up = 1 }, extend)),
-        bind(up, move(.{ .up = 1 }, extend)),
+        bind(.altChar('j'), move(.{ .visual_down = 1 }, extend)),
+        bind(.altChar('k'), move(.{ .visual_up = 1 }, extend)),
+        bind(down, move(.{ .visual_down = 1 }, extend)),
+        bind(up, move(.{ .visual_up = 1 }, extend)),
         bind(home, move(.line_start, extend)),
         bind(end, move(.line_end, extend)),
         .{ .key = .char('g'), .then = .{ .table = &.{
@@ -169,8 +171,8 @@ pub const default: Keymap = .{
         bind(.{ .code = .tab }, &.{edit(.typeAtCursor("\t"))}),
         bind(left, move(.{ .left = 1 }, false)),
         bind(right, move(.{ .right = 1 }, false)),
-        bind(up, move(.{ .up = 1 }, false)),
-        bind(down, move(.{ .down = 1 }, false)),
+        bind(up, move(.{ .visual_up = 1 }, false)),
+        bind(down, move(.{ .visual_down = 1 }, false)),
     },
 };
 

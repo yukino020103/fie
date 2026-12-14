@@ -10,6 +10,7 @@ const Selections = selection.Selections;
 const Motion = selection.Motion;
 const Transaction = @import("history.zig").Transaction;
 const width = @import("width.zig");
+const layout = @import("layout.zig");
 
 // An editing command either transforms selections or transforms the text
 // addressed by those selections: a `SelectionTransform` or a
@@ -38,11 +39,11 @@ pub const SelectionTransform = union(enum) {
     /// end moves one character back.
     unappend,
 
-    /// Moves up and down measure columns with `tab_width`.
-    pub fn apply(self: SelectionTransform, doc: *const Document, tab_width: u8, selections: *Selections) void {
+    /// Only visual motions require a positive text width.
+    pub fn apply(self: SelectionTransform, doc: *const Document, options: layout.Options, selections: *Selections) void {
         const items = selections.items.items;
         switch (self) {
-            .move => |move| return selections.move(doc, tab_width, move.motion, move.extend),
+            .move => |move| return selections.move(doc, options, move.motion, move.extend),
             // Line starts and block cursors keep the order of starts.
             .select_lines => |count| for (items) |*sel| {
                 sel.* = sel.selectLines(doc, count);
@@ -624,6 +625,8 @@ test "typing and backspace act at every block cursor" {
     try expectSelections(neighbours, &.{.{ .anchor = 0, .head = 1 }}, 0);
 }
 
+const headless: layout.Options = .{ .width = 0, .tab_width = width.default_tab_width };
+
 test "selections face backward, take in the next character and give it back" {
     const gpa = std.testing.allocator;
     var doc = try Document.init("ab cd", gpa);
@@ -632,22 +635,22 @@ test "selections face backward, take in the next character and give it back" {
     defer sels.deinit(gpa);
     try sels.add(gpa, &doc, .{ .anchor = 4, .head = 3 });
 
-    (SelectionTransform{ .face_backward = {} }).apply(&doc, width.default_tab_width, &sels);
+    (SelectionTransform{ .face_backward = {} }).apply(&doc, headless, &sels);
     try expectSelections(sels, &.{ .{ .anchor = 2, .head = 0 }, .{ .anchor = 4, .head = 3 } }, 1);
     // Forward, one character on: touching selections stay apart, and
     // overlapping ones merge.
-    (SelectionTransform{ .append = {} }).apply(&doc, width.default_tab_width, &sels);
+    (SelectionTransform{ .append = {} }).apply(&doc, headless, &sels);
     try expectSelections(sels, &.{ .{ .anchor = 0, .head = 3 }, .{ .anchor = 3, .head = 5 } }, 1);
-    (SelectionTransform{ .append = {} }).apply(&doc, width.default_tab_width, &sels);
+    (SelectionTransform{ .append = {} }).apply(&doc, headless, &sels);
     try expectSelections(sels, &.{.{ .anchor = 0, .head = 5 }}, 0);
     // At the end of the text there is no character to take in.
-    (SelectionTransform{ .append = {} }).apply(&doc, width.default_tab_width, &sels);
+    (SelectionTransform{ .append = {} }).apply(&doc, headless, &sels);
     try expectSelections(sels, &.{.{ .anchor = 0, .head = 5 }}, 0);
-    (SelectionTransform{ .unappend = {} }).apply(&doc, width.default_tab_width, &sels);
+    (SelectionTransform{ .unappend = {} }).apply(&doc, headless, &sels);
     try expectSelections(sels, &.{.{ .anchor = 0, .head = 4 }}, 0);
     // A backward selection gives nothing back.
-    (SelectionTransform{ .face_backward = {} }).apply(&doc, width.default_tab_width, &sels);
-    (SelectionTransform{ .unappend = {} }).apply(&doc, width.default_tab_width, &sels);
+    (SelectionTransform{ .face_backward = {} }).apply(&doc, headless, &sels);
+    (SelectionTransform{ .unappend = {} }).apply(&doc, headless, &sels);
     try expectSelections(sels, &.{.{ .anchor = 4, .head = 0 }}, 0);
 }
 
@@ -1047,14 +1050,14 @@ test "selection transforms collapse, flip and select lines" {
     try sels.add(gpa, &doc, .{ .anchor = 7, .head = 4 });
 
     // Each becomes a cursor on its block cursor's character.
-    (SelectionTransform{ .collapse = {} }).apply(&doc, width.default_tab_width, &sels);
+    (SelectionTransform{ .collapse = {} }).apply(&doc, headless, &sels);
     try expectSelections(sels, &.{ .{ .anchor = 1, .head = 2 }, .{ .anchor = 4, .head = 5 } }, 1);
-    (SelectionTransform{ .flip = {} }).apply(&doc, width.default_tab_width, &sels);
+    (SelectionTransform{ .flip = {} }).apply(&doc, headless, &sels);
     try expectSelections(sels, &.{ .{ .anchor = 2, .head = 1 }, .{ .anchor = 5, .head = 4 } }, 1);
     // Whole lines, forward; touching lines stay apart until they overlap.
-    (SelectionTransform{ .select_lines = 1 }).apply(&doc, width.default_tab_width, &sels);
+    (SelectionTransform{ .select_lines = 1 }).apply(&doc, headless, &sels);
     try expectSelections(sels, &.{ .{ .anchor = 0, .head = 3 }, .{ .anchor = 3, .head = 6 } }, 1);
-    (SelectionTransform{ .select_lines = 1 }).apply(&doc, width.default_tab_width, &sels);
+    (SelectionTransform{ .select_lines = 1 }).apply(&doc, headless, &sels);
     try expectSelections(sels, &.{.{ .anchor = 0, .head = 8 }}, 0);
 }
 
@@ -1065,13 +1068,13 @@ test "selecting everything leaves one selection" {
     var sels = try Selections.init(gpa, &doc, .{ .anchor = 1, .head = 2 });
     defer sels.deinit(gpa);
     try sels.add(gpa, &doc, .{ .anchor = 4, .head = 3 });
-    (SelectionTransform{ .select_all = {} }).apply(&doc, width.default_tab_width, &sels);
+    (SelectionTransform{ .select_all = {} }).apply(&doc, headless, &sels);
     try expectSelections(sels, &.{.{ .anchor = 0, .head = 5 }}, 0);
 
     var empty = try Document.init("", gpa);
     defer empty.deinit();
     var at_end = try Selections.init(gpa, &empty, .point(0));
     defer at_end.deinit(gpa);
-    (SelectionTransform{ .select_all = {} }).apply(&empty, width.default_tab_width, &at_end);
+    (SelectionTransform{ .select_all = {} }).apply(&empty, headless, &at_end);
     try expectSelections(at_end, &.{.point(0)}, 0);
 }

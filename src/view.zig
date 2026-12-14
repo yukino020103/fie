@@ -2,6 +2,7 @@ const std = @import("std");
 const Key = @import("key.zig").Key;
 const action = @import("action.zig");
 const Action = action.Action;
+const Context = action.Context;
 const keymap = @import("keymap.zig");
 const Binding = keymap.Binding;
 const Keymap = keymap.Keymap;
@@ -71,7 +72,7 @@ pub const View = struct {
     /// another digit; in insert mode an unbound character without Ctrl or
     /// Alt is typed. Any other unbound key cancels a count, prefix or
     /// register.
-    pub fn handle(self: *View, key: Key) !void {
+    pub fn handle(self: *View, key: Key, context: Context) !void {
         if (self.awaiting_register) {
             self.awaiting_register = false;
             switch (key.code) {
@@ -100,7 +101,7 @@ pub const View = struct {
                     self.register = null;
                 };
                 // Actions stop at the first error; the ones before it stay.
-                for (actions) |each| try self.perform(each, count);
+                for (actions) |each| try self.perform(each, count, context);
                 return;
             },
         };
@@ -121,7 +122,7 @@ pub const View = struct {
                 var bytes: [4]u8 = undefined;
                 // A key holds a Unicode scalar value.
                 const len = std.unicode.utf8Encode(c, &bytes) catch unreachable;
-                try self.perform(.{ .buffer = .{ .edit = .typeAtCursor(bytes[0..len]) } }, null);
+                try self.perform(.{ .buffer = .{ .edit = .typeAtCursor(bytes[0..len]) } }, null, context);
             },
         }
     }
@@ -130,7 +131,8 @@ pub const View = struct {
     /// selection multiply by `count`, undo and redo repeat, paste and
     /// replace repeat each value, and `await_register` keeps it for the next
     /// key; other actions ignore it.
-    pub fn perform(self: *View, act: Action, count: ?usize) !void {
+    /// A visual motion without a text width returns `LayoutUnavailable`.
+    pub fn perform(self: *View, act: Action, count: ?usize, context: Context) !void {
         const times = count orelse 1;
         switch (act) {
             .buffer => |buffer_action| switch (buffer_action) {
@@ -145,21 +147,21 @@ pub const View = struct {
                 },
             },
             .selections => |selection_transform| self.buffer.select(self.selections, switch (selection_transform) {
-                .move => |m| .{
-                    .move = .{
-                        .motion = switch (m.motion) {
-                            // Every motion that takes a count takes it as `usize`.
-                            inline else => |n, tag| if (@TypeOf(n) == usize)
-                                @unionInit(Motion, @tagName(tag), n *| times)
-                            else
-                                m.motion,
-                        },
-                        .extend = m.extend,
-                    },
+                .move => |m| move: {
+                    if (context.text_width == 0 and (m.motion == .visual_up or m.motion == .visual_down))
+                        return error.LayoutUnavailable;
+                    const motion: Motion = switch (m.motion) {
+                        // Every motion that takes a count takes it as `usize`.
+                        inline else => |n, tag| if (@TypeOf(n) == usize)
+                            @unionInit(Motion, @tagName(tag), n *| times)
+                        else
+                            m.motion,
+                    };
+                    break :move .{ .move = .{ .motion = motion, .extend = m.extend } };
                 },
                 .select_lines => |n| .{ .select_lines = n *| times },
                 else => selection_transform,
-            }),
+            }, context.text_width),
             .view => |view_action| switch (view_action) {
                 .enter_mode => |mode| self.enterMode(mode),
                 .checkpoint => if (self.mode == .insert) {
@@ -268,7 +270,7 @@ pub const View = struct {
             // Placed by `keep`, the last selection takes in the line break.
             try self.buffer.edit(self.selections, .{ .address = .end, .text = .{ .each = texts } });
         }
-        self.buffer.select(self.selections, .append);
+        self.buffer.select(self.selections, .append, 0);
         self.appending = true;
     }
 
@@ -278,7 +280,7 @@ pub const View = struct {
         if (self.mode == mode) return;
         if (self.mode == .insert) {
             self.buffer.endStep(self.selections);
-            if (self.appending) self.buffer.select(self.selections, .unappend);
+            if (self.appending) self.buffer.select(self.selections, .unappend, 0);
             self.appending = false;
         }
         if (mode == .insert) self.buffer.beginStep(self.selections);
@@ -331,6 +333,10 @@ const Repeated = struct {
 /// `<esc>`, `<ret>`, `<bs>`, `<tab>`, `<left>`, `<right>`, `<up>`, `<down>`,
 /// `<home>`, `<end>`, `<C-x>` and `<A-x>` for the other keys.
 fn press(view: *View, keys: []const u8) !void {
+    return pressWith(view, keys, .{});
+}
+
+fn pressWith(view: *View, keys: []const u8, context: Context) !void {
     var index: usize = 0;
     while (index < keys.len) {
         if (keys[index] == '<') {
@@ -363,10 +369,10 @@ fn press(view: *View, keys: []const u8) !void {
                 .{ .code = .end }
             else
                 unreachable;
-            try view.handle(key);
+            try view.handle(key, context);
         } else {
             const len = try std.unicode.utf8ByteSequenceLength(keys[index]);
-            try view.handle(.char(try std.unicode.utf8Decode(keys[index .. index + len])));
+            try view.handle(.char(try std.unicode.utf8Decode(keys[index .. index + len])), context);
             index += len;
         }
     }
@@ -750,7 +756,7 @@ test "View types special keys and any character in insert mode" {
     // Arrows move in insert mode; Ctrl and Alt characters aren't typed.
     try press(&view, "<left><C-q>z");
     try expectText(&buffer, "3dé\n\tzax");
-    try view.handle(.{ .code = .{ .char = 'q' }, .alt = true });
+    try view.handle(.{ .code = .{ .char = 'q' }, .alt = true }, .{});
     try expectText(&buffer, "3dé\n\tzax");
 }
 
@@ -792,23 +798,71 @@ test "View moves up and down a line" {
 
     // Column 5 all the way down, past the short line, and back up.
     try press(&view, "j");
-    try expectSelections(&view, &.{.{ .anchor = 12, .head = 15, .goal = 5 }});
-    try press(&view, "<down>");
-    try expectSelections(&view, &.{.{ .anchor = 19, .head = 20, .goal = 5 }});
+    try expectSelections(&view, &.{.{ .anchor = 12, .head = 15, .goal = .{ .logical = 5 } }});
     try press(&view, "j");
-    try expectSelections(&view, &.{.{ .anchor = 25, .head = 26, .goal = 5 }});
+    try expectSelections(&view, &.{.{ .anchor = 19, .head = 20, .goal = .{ .logical = 5 } }});
+    try press(&view, "j");
+    try expectSelections(&view, &.{.{ .anchor = 25, .head = 26, .goal = .{ .logical = 5 } }});
     // A count multiplies.
     try press(&view, "2k");
-    try expectSelections(&view, &.{.{ .anchor = 12, .head = 15, .goal = 5 }});
-    try press(&view, "<up>");
-    try expectSelections(&view, &.{.{ .anchor = 4, .head = 5, .goal = 5 }});
+    try expectSelections(&view, &.{.{ .anchor = 12, .head = 15, .goal = .{ .logical = 5 } }});
+    try press(&view, "k");
+    try expectSelections(&view, &.{.{ .anchor = 4, .head = 5, .goal = .{ .logical = 5 } }});
     // Select mode extends.
     try press(&view, "vj<esc>");
-    try expectSelections(&view, &.{.{ .anchor = 4, .head = 15, .goal = 5 }});
+    try expectSelections(&view, &.{.{ .anchor = 4, .head = 15, .goal = .{ .logical = 5 } }});
     // Insert mode moves with Up and Down: `i` puts the cursor on 'd', Down
     // moves it onto 語, and typing goes before it.
-    try press(&view, "i<down>Z<esc>");
+    try pressWith(&view, "i<down>Z<esc>", .{ .text_width = 20 });
     try expectText(&buffer, "ab\tcd\n日本Z語x\nhi\n0123456789");
+}
+
+test "visual keys count wrapped rows, extend and switch goals with logical movement" {
+    const Range = @import("document.zig").Range;
+    const gpa = std.testing.allocator;
+    var buffer = try Buffer.init(gpa, "abcdefghijk\n0123456789", null);
+    defer buffer.deinit();
+    var registers: Registers = .init(gpa);
+    defer registers.deinit();
+    var view = try View.init(&buffer, .point(1), &keymap.default, &registers);
+    defer view.deinit();
+    const context: Context = .{ .text_width = 8 };
+
+    // Column 1 lands on 'i' in the indented continuation, then on '1'.
+    try pressWith(&view, "v2<A-j>", context);
+    try std.testing.expectEqual(Range{ .start = 1, .end = 14 }, view.selectionSet().items.items[0].range());
+    try pressWith(&view, "<up>", context);
+    try std.testing.expectEqual(Range{ .start = 1, .end = 9 }, view.selectionSet().items.items[0].range());
+    try pressWith(&view, "<esc>j", context);
+    // Logical column 8 from 'i' reaches '8'. Its visual column is 4.
+    try expectSelections(&view, &.{.{ .anchor = 20, .head = 21, .goal = .{ .logical = 8 } }});
+    try pressWith(&view, "2<A-k>", context);
+    try expectSelections(&view, &.{.{ .anchor = 8, .head = 9, .goal = .{ .visual = .{ .column = 4, .width = 8 } } }});
+    try std.testing.expectEqual(0, buffer.history.entries.items.len);
+
+    // Insert-mode arrows also cross soft wraps, without splitting the undo step.
+    try pressWith(&view, "i<up>X<down>Y<esc>", context);
+    try expectText(&buffer, "abcdXefghYijk\n0123456789");
+    try press(&view, "u");
+    try expectText(&buffer, "abcdefghijk\n0123456789");
+}
+
+test "visual goals survive short rows but are recomputed at a different width" {
+    const gpa = std.testing.allocator;
+    var buffer = try Buffer.init(gpa, "abcdefg\nx\n0123456789", null);
+    defer buffer.deinit();
+    var registers: Registers = .init(gpa);
+    defer registers.deinit();
+    var view = try View.init(&buffer, .point(5), &keymap.default, &registers);
+    defer view.deinit();
+    const context: Context = .{ .text_width = 8 };
+
+    try pressWith(&view, "<down><A-j>", context);
+    try std.testing.expectEqual(15, view.selectionSet().items.items[0].cursor(&buffer.document));
+    try pressWith(&view, "<up>", context);
+    // After resizing the goal comes from the LF after x, at column 1.
+    try pressWith(&view, "<down>", .{ .text_width = 12 });
+    try expectSelections(&view, &.{.{ .anchor = 11, .head = 12, .goal = .{ .visual = .{ .column = 1, .width = 12 } } }});
 }
 
 test "View splits an insert session where another set edits" {

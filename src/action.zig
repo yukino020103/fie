@@ -3,6 +3,12 @@ const TextTransform = transform.TextTransform;
 const SelectionTransform = transform.SelectionTransform;
 const Mode = @import("view.zig").Mode;
 
+/// Geometry supplied by the caller for this key or action, not kept on
+/// the view. Zero means no layout is available.
+pub const Context = struct {
+    text_width: usize = 0,
+};
+
 /// What a key, a command palette entry or an agent asks fie to do, tagged by
 /// the target that carries it out. Each target's owner handles its own
 /// kind; today that is `View`, which owns a selection set in a buffer.
