@@ -9,11 +9,16 @@ const Prompt = @import("prompt.zig").Prompt;
 const Session = @import("search.zig").Session;
 const Overlay = @import("renderer.zig").Overlay;
 
-pub fn run(process: std.process.Init, path: []const u8) !void {
+pub fn run(process: std.process.Init, path: ?[]const u8) !void {
     var editor = fie.editor.Editor.init(process.gpa, process.io, .cwd(), &fie.keymap.default);
     defer editor.deinit();
-    const id = try editor.open(path);
+    const id = if (path) |name| try editor.open(name) else try editor.scratch();
     const view = editor.view(id);
+    var label: [std.fmt.count("[scratch {d}]", .{std.math.maxInt(u32)})]u8 = undefined;
+    const scratch = if (path == null)
+        std.fmt.bufPrint(&label, "[scratch {d}]", .{@backingInt(editor.bufferId(id))}) catch unreachable
+    else
+        "";
     var app = try App.init(&editor, id);
     defer app.deinit();
     const viewport = &app.viewport;
@@ -32,6 +37,12 @@ pub fn run(process: std.process.Init, path: []const u8) !void {
             app.message = .{ .err = switch (err) {
                 error.UnsavedChanges => "Unsaved changes. Use :w to save or :q! to discard.",
                 error.UnknownCommand => "Unknown command. Use :w, :q, :wq or :q!",
+                error.AlreadyNamed => "This buffer already has a file. Use :w to save it.",
+                error.FileAlreadyOpen => "That file is already open. Choose a new path.",
+                error.PathAlreadyExists => "Path already exists. Choose a new path.",
+                error.BadPathName => "Invalid file name.",
+                error.FileNotFound => "File or parent directory not found.",
+                error.AccessDenied, error.PermissionDenied => "Permission denied.",
                 error.NoPreviousSearch => "No previous search. Use /, ? or * to search.",
                 error.EmptyPattern => "Cannot search for an empty selection.",
                 error.NoMatch => "No match in this file.",
@@ -50,7 +61,8 @@ pub fn run(process: std.process.Init, path: []const u8) !void {
             _ = frame.reset(.retain_capacity);
             renderer.fit(viewport, screen);
             app.reveal();
-            try renderer.draw(frame.allocator(), screen, view, viewport, path, app.message, overlay);
+            const name = if (view.buffer.location) |file| file.path else scratch;
+            try renderer.draw(frame.allocator(), screen, view, viewport, name, app.message, overlay);
         }
         try term.present();
     }
@@ -217,12 +229,27 @@ const App = struct {
             if (self.editor.view(self.id).buffer.document.dirty) return error.UnsavedChanges;
             return true;
         }
-        if (std.mem.eql(u8, cmd, "w") or std.mem.eql(u8, cmd, "wq")) {
+        const split = std.mem.findAny(u8, cmd, " \t") orelse cmd.len;
+        const name = cmd[0..split];
+        const quit = std.mem.eql(u8, name, "wq");
+        if (!quit and !std.mem.eql(u8, name, "w")) return error.UnknownCommand;
+
+        // Only the separator is syntax. Spaces within a path are literal.
+        const path = std.mem.trimStart(u8, cmd[split..], " \t");
+        if (path.len != 0) {
+            if (std.mem.findAny(u8, path, "\r\n") != null) return error.BadPathName;
+            try self.editor.saveNew(self.id, path);
+        } else if (self.editor.view(self.id).buffer.location == null) {
+            self.prompt.reset(':');
+            try self.prompt.insert(self.editor.gpa, if (quit) "wq " else "w ");
+            self.focus = .command;
+            self.bottom_only = true;
+            return false;
+        } else {
             try self.editor.save(self.id);
-            self.message = .{ .info = "Written" };
-            return cmd.len == 2;
         }
-        return error.UnknownCommand;
+        self.message = .{ .info = "Written" };
+        return quit;
     }
 };
 
@@ -354,6 +381,42 @@ test "confirmation recomputes after edits and merges only the preview until Ente
     try std.testing.expectEqual(fie.view.Mode.select, view.mode);
     try std.testing.expectEqual(fie.selection.Selection{ .anchor = 6, .head = 17 }, view.selectionSet().items.items[0]);
     try std.testing.expectEqual(1, view.buffer.history.entries.items.len);
+}
+
+test "scratch writes prompt for a literal path and respect quit only after success" {
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var editor = fie.editor.Editor.init(gpa, std.testing.io, tmp.dir, &fie.keymap.default);
+    defer editor.deinit();
+    var app = try App.init(&editor, try editor.scratch());
+    defer app.deinit();
+    const enter: terminal.Event = .{ .key = .{ .code = .enter } };
+    try press(&app, .char('i'));
+    try press(&app, .char('x'));
+    try press(&app, .{ .code = .escape });
+    try std.testing.expectError(error.UnsavedChanges, app.execute("q"));
+    try press(&app, .char(':'));
+    try press(&app, .char('w'));
+    try std.testing.expect(!try app.dispatch(enter));
+    try std.testing.expectEqualStrings("w ", app.prompt.text.items);
+    try press(&app, .{ .code = .escape });
+    try std.testing.expect(app.focus == .document);
+    try std.testing.expect(!try app.execute("wq"));
+    try std.testing.expectEqualStrings("wq ", app.prompt.text.items);
+    try std.testing.expect(!try app.dispatch(.{ .paste = "missing/file" }));
+    try std.testing.expectError(error.FileNotFound, app.dispatch(enter));
+    try std.testing.expect(app.focus == .document);
+    try std.testing.expectError(error.UnsavedChanges, app.execute("q"));
+    try std.testing.expect(!try app.execute("wq"));
+    try std.testing.expect(!try app.dispatch(.{ .paste = "日 notes.txt" }));
+    try std.testing.expect(try app.dispatch(enter));
+    const saved = try tmp.dir.readFileAlloc(std.testing.io, "日 notes.txt", gpa, .unlimited);
+    defer gpa.free(saved);
+    try std.testing.expectEqualStrings("x\n", saved);
+    try std.testing.expectError(error.AlreadyNamed, app.execute("w other"));
+    try std.testing.expectError(error.AlreadyNamed, app.execute("wq other"));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(std.testing.io, "other", .{}));
 }
 
 test "commands only execute on Enter, and a failed write or dirty quit stays open" {

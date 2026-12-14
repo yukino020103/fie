@@ -17,15 +17,16 @@ them, keeps an undo history, and opens and saves the document's file. A
 selection set in a buffer. `layout` wraps text into visual rows, and a
 `Viewport` shows a window of those rows around a view's primary cursor.
 `Registers` hold yanked text that views paste.
-`Languages` choose a file's grammar by its extension, and an `Editor` owns
-the open files, one buffer each, their views, the registers and the
-languages, and sends keys to the focused view.
+`Languages` choose a file's grammar by its extension. An `Editor` owns
+named and scratch buffers, their views, the registers and the languages,
+and sends keys to the focused view.
 
 ## Run fie
 
 With Zig 0.17.1, run `zig build run -- src/editor.zig` or `zig build`
-and then `./zig-out/bin/fie <file>`. Pass one UTF-8 file or `--help`.
-A missing file starts empty and is created on the first write.
+and then `./zig-out/bin/fie [file]`. Run `fie` without a filename for
+an empty scratch buffer, or pass one UTF-8 file or `--help`. A missing
+file starts empty and is created on the first write.
 
 - Press `i` to insert, `Esc` for normal mode, `v` to select. Move with
   `h`/`j`/`k`/`l` or the arrows. `Ctrl-u` and `Ctrl-d` scroll up and
@@ -36,10 +37,14 @@ A missing file starts empty and is created on the first write.
   for the primary selection, `n` repeats and `N` reverses once.
 - In normal or select mode, `:` opens the command prompt. `Enter` runs
   the command and `Esc` cancels. See [line editing](#line-editing) for
-  movement and deletion keys. `:w`
-  writes, `:q` quits unless there are unsaved changes, `:wq` writes
-  before quitting, and `:q!` discards changes. A failed write keeps the
-  editor open.
+  movement and deletion keys. `:w` writes, `:q` quits unless there are
+  unsaved changes, `:wq` writes before quitting, and `:q!` discards
+  changes. A failed write keeps the editor open.
+- `[scratch N]` is an unnamed buffer. Use `:w notes.tex` or
+  `:wq notes.tex` to give it a new file. Without a path, either command
+  stays in the prompt with a space ready for the filename. Spaces within
+  the path are literal; don't quote it. Once named, use `:w` or `:wq`
+  without a path. A different name is not supported for a named buffer.
 - A bracketed terminal paste is literal text, not keystrokes. It inserts
   at each cursor in insert mode, goes after each selection in normal mode,
   and replaces selections in select mode. It leaves registers alone.
@@ -646,6 +651,13 @@ Line endings live in [src/file.zig](src/file.zig); opening and saving in
 - **Saving adds a missing final line break.** As in Helix, non-empty text
   that doesn't end with LF first gets one, as an edit that every selection
   set and the syntax tree follow; the file then gets it in its line ending.
+- **Naming a scratch buffer never overwrites a path.** The first write
+  refuses open paths, existing files, directories and symlinks, including
+  dangling ones. It installs the temporary file atomically without
+  replacement. Only success attaches the path and its language, preserving
+  the buffer's identity, selections, scroll anchors and undo history.
+  A failed write leaves it unnamed; as with an ordinary save, a final LF
+  already added to the document remains undoable.
 - **Saving replaces the file whole.** The text goes to a temporary file in
   the same directory, which then replaces the file, so a failed save leaves
   the file as it was and the buffer dirty. The file keeps its permissions;
@@ -740,13 +752,17 @@ yanking and pasting are in [src/view.zig](src/view.zig).
 The implementation and tests live together in
 [src/editor.zig](src/editor.zig).
 
-- **An `Editor` owns the open files.** It holds one buffer per file, the
-  views on them, shared registers and search state, and language grammars.
+- **An `Editor` owns buffers independently of their paths.** `BufferId`
+  numbers start at one and are never reused. `scratch` creates an unnamed
+  plain-text buffer with no path entry. `saveNew` names it without changing
+  its number or `ViewId`. The editor also owns the views, shared registers
+  and search state, and language grammars.
   It borrows the I/O, the directory paths are relative to, and the keymap.
   It must stay in place after `init`, since its views point into it.
 - **A file is opened once.** Files go by their absolute path: resolved,
-  with symlinks followed, for a file that exists, and made absolute for one
-  that doesn't. `open` returns the view of a file already open; otherwise
+  with symlinks followed, for a file that exists. For a missing file fie
+  resolves the parent directory when it exists, otherwise it uses the
+  absolute path. `open` returns the view of a file already open; otherwise
   it opens the file in its language, as a missing file opens empty, and
   makes a view with a cursor at its start. Either way that view is focused.
   When opening fails, nothing is opened.

@@ -108,7 +108,7 @@ pub const Buffer = struct {
         return buffer;
     }
 
-    /// Write the text to the buffer's file, which it must have, with every
+    /// Write the text to the buffer's file, with every
     /// LF in the file's line ending. As in Helix, non-empty text that
     /// doesn't end with LF first gets one, as an edit that every selection
     /// set and the syntax tree follow. The text goes to a temporary file
@@ -116,7 +116,7 @@ pub const Buffer = struct {
     /// symlink, the link's target is replaced. If anything fails, the file
     /// is as it was and the buffer stays dirty.
     pub fn save(self: *Buffer, io: std.Io) !void {
-        const location = self.location.?;
+        const location = self.location orelse return error.NoFileName;
         var permissions: ?std.Io.File.Permissions = null;
         var resolved: ?[:0]u8 = null;
         defer if (resolved) |path| self.gpa.free(path);
@@ -139,12 +139,45 @@ pub const Buffer = struct {
         // Creating applies the umask; give the file its old permissions exactly.
         if (permissions) |kept| try atomic.file.setPermissions(io, kept);
 
+        try self.writeText(io, atomic.file);
+        try atomic.replace(io);
+        self.markSaved();
+    }
+
+    /// First write of a scratch buffer. Keep the old buffer and history;
+    /// publish the location and grammar only after the file is installed.
+    pub fn saveNew(self: *Buffer, io: std.Io, dir: std.Io.Dir, path: []const u8, grammar: ?*const Grammar) !void {
+        std.debug.assert(self.location == null and self.syntax == null);
+        if (dir.statFile(io, path, .{ .follow_symlinks = false })) |_| {
+            return error.PathAlreadyExists;
+        } else |err| switch (err) {
+            error.FileNotFound => {},
+            else => |e| return e,
+        }
+        const owned = try self.gpa.dupe(u8, path);
+        errdefer self.gpa.free(owned);
+        var atomic = try dir.createFileAtomic(io, path, .{});
+        defer atomic.deinit(io);
+        try self.writeText(io, atomic.file);
+        // Parse the exact text written, including a possible final LF.
+        var syntax = if (grammar) |language| try Syntax.init(language, &self.document) else null;
+        errdefer if (syntax) |*syn| syn.deinit(self.gpa);
+        // Unlike replace, link refuses even a concurrent destination creation.
+        try atomic.link(io);
+        self.location = .{ .dir = dir, .path = owned };
+        self.syntax = syntax;
+        self.markSaved();
+    }
+
+    fn writeText(self: *Buffer, io: std.Io, target: std.Io.File) !void {
         try self.addFinalLineBreak();
         var write_buffer: [16 * 1024]u8 = undefined;
-        var writer = atomic.file.writer(io, &write_buffer);
+        var writer = target.writer(io, &write_buffer);
         file.write(&self.document, self.line_ending, &writer.interface) catch return writer.err orelse error.WriteFailed;
         writer.interface.flush() catch return writer.err orelse error.WriteFailed;
-        try atomic.replace(io);
+    }
+
+    fn markSaved(self: *Buffer) void {
         self.document.markSaved();
         self.history.saved = self.history.position;
         // Growing the entry the text was saved at would make undoing back

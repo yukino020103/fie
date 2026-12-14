@@ -13,9 +13,17 @@ const View = @import("view.zig").View;
 /// One view in an `Editor`. Ids are never reused.
 pub const ViewId = enum(u32) { _ };
 
-/// The files open in fie: one buffer per file, the views on them, the
-/// registers and search the views share and the languages' grammars the buffers
-/// borrow. Keys go to the focused view.
+/// One document in an editor, numbered from one in creation order.
+/// Naming a scratch buffer doesn't change its id. Closed ids are not reused.
+pub const BufferId = enum(u32) { _ };
+
+const OpenView = struct {
+    ptr: *View,
+    buffer_id: BufferId,
+};
+
+/// The open buffers and their views, shared registers, search and grammars.
+/// Keys go to the focused view.
 pub const Editor = struct {
     gpa: Allocator,
     io: std.Io,
@@ -27,11 +35,12 @@ pub const Editor = struct {
     languages: Languages,
     registers: Registers,
     search: Search,
-    /// By the file's absolute path: resolved, with symlinks followed, for a
-    /// file that exists, and by its path made absolute for one that doesn't.
-    buffers: std.StringArrayHashMapUnmanaged(*Buffer) = .empty,
-    views: std.AutoArrayHashMapUnmanaged(ViewId, *View) = .empty,
-    next_id: u32 = 0,
+    buffers: std.AutoArrayHashMapUnmanaged(BufferId, *Buffer) = .empty,
+    /// Owns the absolute path keys. Unnamed buffers have no entry.
+    files: std.StringArrayHashMapUnmanaged(BufferId) = .empty,
+    views: std.AutoArrayHashMapUnmanaged(ViewId, OpenView) = .empty,
+    next_buffer_id: u32 = 1,
+    next_view_id: u32 = 0,
     /// The view keys go to; null when no view is open.
     focused: ?ViewId = null,
 
@@ -49,15 +58,16 @@ pub const Editor = struct {
     }
 
     pub fn deinit(self: *Editor) void {
-        for (self.views.values()) |view_ptr| {
-            view_ptr.deinit();
-            self.gpa.destroy(view_ptr);
+        for (self.views.values()) |entry| {
+            entry.ptr.deinit();
+            self.gpa.destroy(entry.ptr);
         }
         self.views.deinit(self.gpa);
-        for (self.buffers.keys(), self.buffers.values()) |path, buffer| {
+        for (self.files.keys()) |path| self.gpa.free(path);
+        self.files.deinit(self.gpa);
+        for (self.buffers.values()) |buffer| {
             buffer.deinit();
             self.gpa.destroy(buffer);
-            self.gpa.free(path);
         }
         self.buffers.deinit(self.gpa);
         self.registers.deinit();
@@ -72,38 +82,57 @@ pub const Editor = struct {
     /// empty, and saving creates it. When opening fails, nothing is opened.
     pub fn open(self: *Editor, path: []const u8) !ViewId {
         const absolute = try self.identify(path);
-        if (self.buffers.get(absolute)) |buffer| {
+        if (self.files.get(absolute)) |buffer_id| {
             self.gpa.free(absolute);
             // A buffer goes with its last view, so it has one.
-            const id = for (self.views.keys(), self.views.values()) |id, view_ptr| {
-                if (view_ptr.buffer == buffer) break id;
+            const id = for (self.views.keys(), self.views.values()) |id, entry| {
+                if (entry.buffer_id == buffer_id) break id;
             } else unreachable;
             self.focused = id;
             return id;
         }
         errdefer self.gpa.free(absolute);
+        try self.files.ensureUnusedCapacity(self.gpa, 1);
+        const id = try self.create(path);
+        self.files.putAssumeCapacityNoClobber(absolute, self.bufferId(id));
+        return id;
+    }
+
+    /// Focus a new, empty, unnamed buffer.
+    pub fn scratch(self: *Editor) !ViewId {
+        return self.create(null);
+    }
+
+    fn create(self: *Editor, path: ?[]const u8) !ViewId {
         try self.buffers.ensureUnusedCapacity(self.gpa, 1);
         try self.views.ensureUnusedCapacity(self.gpa, 1);
-
-        const grammar = try self.languages.grammarFor(path);
         const buffer = try self.gpa.create(Buffer);
         errdefer self.gpa.destroy(buffer);
-        buffer.* = try Buffer.open(self.gpa, self.io, self.dir, path, grammar);
+        buffer.* = if (path) |name|
+            try Buffer.open(self.gpa, self.io, self.dir, name, try self.languages.grammarFor(name))
+        else
+            try Buffer.init(self.gpa, "", null);
         errdefer buffer.deinit();
         const view_ptr = try self.gpa.create(View);
         errdefer self.gpa.destroy(view_ptr);
         view_ptr.* = try View.init(buffer, .point(0), self.keymap, &self.registers, &self.search);
 
-        const id: ViewId = @fromBackingInt(@intCast(self.next_id));
-        self.next_id += 1;
-        self.buffers.putAssumeCapacityNoClobber(absolute, buffer);
-        self.views.putAssumeCapacityNoClobber(id, view_ptr);
+        const buffer_id: BufferId = @fromBackingInt(self.next_buffer_id);
+        const id: ViewId = @fromBackingInt(self.next_view_id);
+        self.next_buffer_id += 1;
+        self.next_view_id += 1;
+        self.buffers.putAssumeCapacityNoClobber(buffer_id, buffer);
+        self.views.putAssumeCapacityNoClobber(id, .{ .ptr = view_ptr, .buffer_id = buffer_id });
         self.focused = id;
         return id;
     }
 
     pub fn view(self: *Editor, id: ViewId) *View {
-        return self.views.get(id).?;
+        return self.views.get(id).?.ptr;
+    }
+
+    pub fn bufferId(self: *const Editor, id: ViewId) BufferId {
+        return self.views.get(id).?.buffer_id;
     }
 
     /// Save the file of view `id`'s buffer; see `Buffer.save`.
@@ -111,28 +140,45 @@ pub const Editor = struct {
         try self.view(id).buffer.save(self.io);
     }
 
+    /// Give a scratch buffer its first file, never replacing an existing
+    /// path. After the atomic write succeeds, registration cannot fail.
+    pub fn saveNew(self: *Editor, id: ViewId, path: []const u8) !void {
+        const buffer = self.view(id).buffer;
+        if (buffer.location != null) return error.AlreadyNamed;
+        if (path.len == 0 or std.mem.indexOfScalar(u8, path, 0) != null) return error.BadPathName;
+        const absolute = try self.identify(path);
+        errdefer self.gpa.free(absolute);
+        if (self.files.contains(absolute)) return error.FileAlreadyOpen;
+        try self.files.ensureUnusedCapacity(self.gpa, 1);
+        try buffer.saveNew(self.io, self.dir, path, try self.languages.grammarFor(path));
+        self.files.putAssumeCapacityNoClobber(absolute, self.bufferId(id));
+    }
+
     /// Remove view `id`. Its buffer goes with its last view, which fails
     /// with `UnsavedChanges`, removing nothing, while the buffer is dirty,
     /// unless `force`. When the focused view goes, the newest view left is
     /// focused.
     pub fn close(self: *Editor, id: ViewId, force: bool) error{UnsavedChanges}!void {
-        const view_ptr = self.view(id);
-        const buffer = view_ptr.buffer;
+        const entry = self.views.get(id).?;
+        const buffer = entry.ptr.buffer;
         const last = for (self.views.values()) |other| {
-            if (other != view_ptr and other.buffer == buffer) break false;
+            if (other.ptr != entry.ptr and other.buffer_id == entry.buffer_id) break false;
         } else true;
         if (last and buffer.document.dirty and !force) return error.UnsavedChanges;
 
-        view_ptr.deinit();
-        self.gpa.destroy(view_ptr);
+        entry.ptr.deinit();
+        self.gpa.destroy(entry.ptr);
         _ = self.views.orderedRemove(id);
         if (last) {
-            const index = std.mem.indexOfScalar(*Buffer, self.buffers.values(), buffer).?;
-            const path = self.buffers.keys()[index];
-            self.buffers.orderedRemoveAt(index);
+            if (buffer.location != null) {
+                const index = std.mem.indexOfScalar(BufferId, self.files.values(), entry.buffer_id).?;
+                const path = self.files.keys()[index];
+                self.files.swapRemoveAt(index);
+                self.gpa.free(path);
+            }
+            _ = self.buffers.orderedRemove(entry.buffer_id);
             buffer.deinit();
             self.gpa.destroy(buffer);
-            self.gpa.free(path);
         }
         if (self.focused == id) {
             const ids = self.views.keys();
@@ -149,9 +195,19 @@ pub const Editor = struct {
     fn identify(self: *Editor, path: []const u8) ![]u8 {
         const real = self.dir.realPathFileAlloc(self.io, path, self.gpa) catch |err| switch (err) {
             error.FileNotFound => {
-                const base = try self.dir.realPathFileAlloc(self.io, ".", self.gpa);
+                // A new file under a symlinked directory must have the same
+                // identity before creation as it will have afterwards.
+                const parent = std.fs.path.dirname(path) orelse ".";
+                const base = self.dir.realPathFileAlloc(self.io, parent, self.gpa) catch |parent_err| switch (parent_err) {
+                    error.FileNotFound => {
+                        const cwd = try self.dir.realPathFileAlloc(self.io, ".", self.gpa);
+                        defer self.gpa.free(cwd);
+                        return std.fs.path.resolveAlloc(self.gpa, &.{ cwd, path });
+                    },
+                    else => |e| return e,
+                };
                 defer self.gpa.free(base);
-                return std.fs.path.resolveAlloc(self.gpa, &.{ base, path });
+                return std.fs.path.resolveAlloc(self.gpa, &.{ base, std.fs.path.basename(path) });
             },
             else => |e| return e,
         };
@@ -206,6 +262,141 @@ test "search survives closing its source buffer, empty patterns and missing matc
     try std.testing.expectEqual(7, other.selectionSet().items.items[0].head);
     try press(&editor, "cZ<esc>");
     try expectText(other.buffer, "axb Z");
+}
+
+test "scratch ids survive naming, never collide with paths and are not reused after close" {
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var editor: Editor = .init(gpa, std.testing.io, tmp.dir, &keymap.default);
+    defer editor.deinit();
+    const first = try editor.scratch();
+    const second = try editor.scratch();
+    try std.testing.expectEqual(1, @backingInt(editor.bufferId(first)));
+    try std.testing.expectEqual(2, @backingInt(editor.bufferId(second)));
+    try std.testing.expectEqual(0, editor.files.count());
+    try std.testing.expectError(error.NoFileName, editor.save(first));
+    try editor.close(second, false);
+    const named = try editor.open("[scratch 1]");
+    try std.testing.expectEqual(3, @backingInt(editor.bufferId(named)));
+    try std.testing.expectError(error.FileAlreadyOpen, editor.saveNew(first, "./[scratch 1]"));
+    try editor.close(named, false);
+    try editor.saveNew(first, "[scratch 1]");
+    try std.testing.expectEqual(first, try editor.open("[scratch 1]"));
+    try std.testing.expectEqual(1, @backingInt(editor.bufferId(first)));
+    try editor.close(first, false);
+    const reopened = try editor.open("[scratch 1]");
+    try std.testing.expectEqual(4, @backingInt(editor.bufferId(reopened)));
+}
+
+test "first write attaches syntax to the same document, selections, anchors and history" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io, "src", .default_dir);
+    try tmp.dir.symLink(io, "src", "alias", .{ .is_directory = true });
+    var editor: Editor = .init(gpa, io, tmp.dir, &keymap.default);
+    defer editor.deinit();
+    const id = try editor.scratch();
+    const number = editor.bufferId(id);
+    const v = editor.view(id);
+    const buf = v.buffer;
+    try press(&editor, "iconst x = 1;<esc>gg");
+    const anchor = try buf.addAnchor(6);
+    defer buf.removeAnchor(anchor);
+    const set = v.selections;
+    const before = v.selectionSet().items.items[0];
+    try std.testing.expect(buf.document.dirty and buf.syntax == null);
+    try std.testing.expectError(error.UnsavedChanges, editor.close(id, false));
+
+    try editor.saveNew(id, "alias/name.zig");
+    try std.testing.expectEqual(id, try editor.open("src/name.zig"));
+    try std.testing.expectEqual(number, editor.bufferId(id));
+    try std.testing.expect(v == editor.view(id) and v.buffer == buf);
+    try std.testing.expectEqual(set, v.selections);
+    try std.testing.expectEqual(before, v.selectionSet().items.items[0]);
+    try std.testing.expectEqual(6, buf.anchor(anchor));
+    try std.testing.expectEqualStrings("alias/name.zig", buf.location.?.path);
+    try std.testing.expectEqual(buf.document.version, buf.syntax.?.version);
+    try std.testing.expect(!buf.document.dirty);
+    try expectText(buf, "const x = 1;\n");
+    // The added LF and the original typing remain separate undo steps.
+    try press(&editor, "u");
+    try expectText(buf, "const x = 1;");
+    try std.testing.expect(buf.document.dirty);
+    try press(&editor, "u");
+    try expectText(buf, "");
+    try press(&editor, "UU");
+    try expectText(buf, "const x = 1;\n");
+    try std.testing.expect(!buf.document.dirty);
+    try press(&editor, "ggi//<esc>");
+    try editor.save(id);
+    const saved = try tmp.dir.readFileAlloc(io, "src/name.zig", gpa, .unlimited);
+    defer gpa.free(saved);
+    try std.testing.expectEqualStrings("//const x = 1;\n", saved);
+    try std.testing.expectEqual(buf.document.version, buf.syntax.?.version);
+}
+
+test "first write refuses files, symlinks, directories, open names and missing parents" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "existing", .data = "original" });
+    try tmp.dir.symLink(io, "existing", "link", .{});
+    try tmp.dir.symLink(io, "absent", "dangling", .{});
+    try tmp.dir.createDir(io, "folder", .default_dir);
+    var editor: Editor = .init(gpa, io, tmp.dir, &keymap.default);
+    defer editor.deinit();
+    _ = try editor.open("folder/missing");
+    const id = try editor.scratch();
+    try press(&editor, "idraft<esc>");
+    try std.testing.expectError(error.FileAlreadyOpen, editor.saveNew(id, "folder/./missing"));
+    for ([_][]const u8{ "existing", "link", "dangling", "folder" }) |path| {
+        try std.testing.expectError(error.PathAlreadyExists, editor.saveNew(id, path));
+    }
+    try std.testing.expectError(error.FileNotFound, editor.saveNew(id, "missing/file.zig"));
+    const buf = editor.view(id).buffer;
+    try std.testing.expect(buf.document.dirty and buf.location == null and buf.syntax == null);
+    try std.testing.expectEqual(1, editor.files.count());
+    try expectText(buf, "draft");
+    const original = try tmp.dir.readFileAlloc(io, "existing", gpa, .unlimited);
+    defer gpa.free(original);
+    try std.testing.expectEqualStrings("original", original);
+    var link: [32]u8 = undefined;
+    try std.testing.expectEqualStrings("existing", link[0..try tmp.dir.readLink(io, "link", &link)]);
+    try std.testing.expectEqualStrings("absent", link[0..try tmp.dir.readLink(io, "dangling", &link)]);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "folder/missing", .{}));
+    try editor.close(id, true);
+}
+
+test "allocation failure never publishes a partial scratch buffer or file association" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, struct {
+        fn firstWrite(gpa: Allocator) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var editor: Editor = .init(gpa, std.testing.io, tmp.dir, &keymap.default);
+            defer editor.deinit();
+            const id = editor.scratch() catch |err| {
+                try std.testing.expectEqual(0, editor.buffers.count());
+                try std.testing.expectEqual(0, editor.views.count());
+                try std.testing.expect(editor.focused == null);
+                return err;
+            };
+            const v = editor.view(id);
+            try v.buffer.edit(v.selections, .insert("draft"));
+            editor.saveNew(id, "out.txt") catch |err| {
+                try std.testing.expectError(error.FileNotFound, tmp.dir.access(std.testing.io, "out.txt", .{}));
+                try std.testing.expect(editor.view(id) == v);
+                try std.testing.expect(v.buffer.location == null and v.buffer.document.dirty);
+                try std.testing.expectEqual(0, editor.files.count());
+                return err;
+            };
+            try std.testing.expect(!v.buffer.document.dirty);
+            try std.testing.expectEqual(1, editor.files.count());
+        }
+    }.firstWrite, .{});
 }
 
 test "Editor opens each file once, in its language" {
