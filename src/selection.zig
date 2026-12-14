@@ -107,6 +107,8 @@ pub const Selection = struct {
                 break :target offset;
             },
             .line_start => (doc.lineAt(from) catch unreachable).start,
+            .word_back => doc.wordBoundary(from, false),
+            .word_forward => doc.wordBoundary(from, true),
             .line_end => target: {
                 const line = doc.lineAt(from) catch unreachable;
                 // On an empty line, the block covers the line break.
@@ -243,6 +245,9 @@ pub const Motion = union(enum) {
     first_non_blank,
     first_non_blank_or_line_start,
     line_break,
+    /// Insertion points on this line, without selecting the intervening word.
+    word_back,
+    word_forward,
     next_word_start: usize,
     next_word_end: usize,
     previous_word_start: usize,

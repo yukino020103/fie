@@ -144,6 +144,7 @@ pub const View = struct {
         switch (act) {
             .buffer => |buffer_action| switch (buffer_action) {
                 .edit => |text_transform| try self.buffer.edit(self.selections, text_transform),
+                .erase => |deletion| try self.buffer.erase(self.selections, deletion),
                 .undo => for (0..times) |_| {
                     if (self.buffer.history.position == 0) break;
                     try self.buffer.undo();
@@ -1041,6 +1042,57 @@ test "visual goals survive short rows but are recomputed at a different width" {
     // After resizing the goal comes from the LF after x, at column 1.
     try pressWith(&view, "<down>", .{ .text_width = 12 });
     try expectSelections(&view, &.{.{ .anchor = 11, .head = 12, .goal = .{ .visual = .{ .column = 1, .width = 12 } } }});
+}
+
+test "insert word and character shortcuts use insertion points and stay in one undo step" {
+    const gpa = std.testing.allocator;
+    var buffer = try Buffer.init(gpa, "ab日.cd  ef\nnext", null);
+    defer buffer.deinit();
+    var registers: Registers = .init(gpa);
+    defer registers.deinit();
+    var state: search.Search = .{ .gpa = gpa };
+    defer state.deinit();
+    var view = try View.init(&buffer, .point(0), &keymap.default, &registers, &state);
+    defer view.deinit();
+    try press(&view, "i<A-f><A-d>");
+    try expectText(&buffer, "ab日cd  ef\nnext");
+    try press(&view, "<C-b>!<C-f>?<C-e><A-d><A-f>");
+    try expectText(&buffer, "ab!日?cd  ef\nnext");
+    try press(&view, "<A-b><C-w>");
+    try expectText(&buffer, "ab!日?ef\nnext");
+    try press(&view, "<C-u><C-a><C-w><A-b>X<C-[>");
+    try expectText(&buffer, "Xef\nnext");
+    try std.testing.expectEqual(Mode.normal, view.mode);
+    try press(&view, "u");
+    try expectText(&buffer, "ab日.cd  ef\nnext");
+    try press(&view, "v<C-[>");
+    try std.testing.expectEqual(Mode.normal, view.mode);
+    try press(&view, "i<end>Y<home>Z<esc>");
+    try expectText(&buffer, "Zab日.cd  efY\nnext");
+}
+
+test "overlapping insert cuts remove each byte once, preserve other lines and restore cursors on undo" {
+    const gpa = std.testing.allocator;
+    for ([_][]const u8{ "<A-d>", "<C-w>", "<C-u>" }) |keys| {
+        var buffer = try Buffer.init(gpa, "abcdef!\nxyz", null);
+        defer buffer.deinit();
+        var registers: Registers = .init(gpa);
+        defer registers.deinit();
+        var state: search.Search = .{ .gpa = gpa };
+        defer state.deinit();
+        var view = try View.init(&buffer, .point(1), &keymap.default, &registers, &state);
+        defer view.deinit();
+        try buffer.addSelection(view.selections, .point(4));
+        try buffer.addSelection(view.selections, .point(9));
+        try press(&view, "i");
+        try press(&view, keys);
+        try press(&view, "|<esc>");
+        try expectText(&buffer, if (keys[1] == 'A') "a|!\nx|" else "|ef!\n|yz");
+        try std.testing.expectEqual(2, view.selectionSet().items.items.len);
+        try press(&view, "u");
+        try expectText(&buffer, "abcdef!\nxyz");
+        try std.testing.expectEqual(3, view.selectionSet().items.items.len);
+    }
 }
 
 test "View splits an insert session where another set edits" {

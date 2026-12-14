@@ -19,11 +19,34 @@ pub const Binding = struct {
     };
 };
 
+pub const LineEdit = enum {
+    submit,
+    cancel,
+    backspace,
+    left,
+    right,
+    home,
+    end,
+    word_back,
+    word_forward,
+    erase_back,
+    erase_forward,
+    erase_start,
+};
+
+pub const LineBinding = struct { Key, LineEdit };
+
 /// One table of bindings per mode.
 pub const Keymap = struct {
     normal: []const Binding,
     insert: []const Binding,
     select: []const Binding,
+    prompt: []const LineBinding = &.{},
+
+    pub fn promptAction(self: *const Keymap, key: Key) ?LineEdit {
+        for (self.prompt) |binding| if (binding[0].eql(key)) return binding[1];
+        return null;
+    }
 
     pub fn table(self: *const Keymap, mode: Mode) []const Binding {
         return switch (mode) {
@@ -142,8 +165,50 @@ const shared: []const Binding = &.{
     bind(.char('%'), select(.select_all)),
 };
 
-/// Helix's keys for what fie can do so far. In insert mode, characters the
-/// table doesn't bind are typed.
+// Default bindings, not terminal-level aliases. A different map may bind
+// the same keys differently in the prompt and in the document.
+const line_keys = [_]LineBinding{
+    .{ escape, .cancel },
+    .{ .ctrlChar('['), .cancel },
+    .{ .{ .code = .enter }, .submit },
+    .{ .{ .code = .backspace }, .backspace },
+    .{ left, .left },
+    .{ right, .right },
+    .{ home, .home },
+    .{ end, .end },
+    .{ .ctrlChar('b'), .left },
+    .{ .ctrlChar('f'), .right },
+    .{ .ctrlChar('a'), .home },
+    .{ .ctrlChar('e'), .end },
+    .{ .altChar('b'), .word_back },
+    .{ .altChar('f'), .word_forward },
+    .{ .altChar('d'), .erase_forward },
+    .{ .ctrlChar('w'), .erase_back },
+    .{ .ctrlChar('u'), .erase_start },
+};
+
+const insert_line_keys = blk: {
+    var bindings: [line_keys.len]Binding = undefined;
+    for (line_keys, 0..) |binding, i| {
+        bindings[i] = bind(binding[0], switch (binding[1]) {
+            .submit => &.{edit(.typeAtCursor("\n"))},
+            .cancel => &.{enter(.normal)},
+            .backspace => &.{edit(.backspace)},
+            .left => move(.{ .left = 1 }, false),
+            .right => move(.{ .right = 1 }, false),
+            .home => move(.line_start, false),
+            .end => move(.line_break, false),
+            .word_back => move(.word_back, false),
+            .word_forward => move(.word_forward, false),
+            .erase_forward => &.{.{ .buffer = .{ .erase = .word_forward } }},
+            .erase_back => &.{.{ .buffer = .{ .erase = .word_back } }},
+            .erase_start => &.{.{ .buffer = .{ .erase = .line_start } }},
+        });
+    }
+    break :blk bindings;
+};
+
+/// In insert mode, characters the table doesn't bind are typed.
 pub const default: Keymap = .{
     .normal = motions(false) ++ inserts(false) ++ shared ++ &[_]Binding{
         bind(.char('d'), &.{ yank, edit(.delete) }),
@@ -165,15 +230,12 @@ pub const default: Keymap = .{
         bind(.char('R'), &.{ .{ .registers = .replace }, enter(.normal) }),
         bind(.char('v'), &.{enter(.normal)}),
         bind(escape, &.{enter(.normal)}),
+        bind(.ctrlChar('['), &.{enter(.normal)}),
     },
-    .insert = &.{
-        bind(escape, &.{enter(.normal)}),
+    .prompt = &line_keys,
+    .insert = &insert_line_keys ++ &[_]Binding{
         bind(.ctrlChar('s'), &.{.{ .view = .checkpoint }}),
-        bind(.{ .code = .backspace }, &.{edit(.backspace)}),
-        bind(.{ .code = .enter }, &.{edit(.typeAtCursor("\n"))}),
         bind(.{ .code = .tab }, &.{edit(.typeAtCursor("\t"))}),
-        bind(left, move(.{ .left = 1 }, false)),
-        bind(right, move(.{ .right = 1 }, false)),
         bind(up, move(.{ .visual_up = 1 }, false)),
         bind(down, move(.{ .visual_down = 1 }, false)),
     },

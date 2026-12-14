@@ -43,7 +43,7 @@ const SelectionSet = struct {
 
 /// A document and everything that follows its edits: its syntax tree, when
 /// it has a language, one selection set per view or agent, and any tracked
-/// anchors. Change its text only through `edit`, `undo` and `redo`.
+/// anchors. Change its text only through `edit`, `erase`, `undo` and `redo`.
 pub const Buffer = struct {
     gpa: Allocator,
     /// Read it freely; change it only through `edit`, `undo` and `redo`.
@@ -234,15 +234,24 @@ pub const Buffer = struct {
     /// selection set and to the syntax tree, also when it fails partway,
     /// and into the history, before its result is returned.
     pub fn edit(self: *Buffer, id: SelectionSetId, text_transform: TextTransform) !void {
-        const set = self.selection_sets.getPtr(id).?;
-        const own = &set.selections;
         // Keep a document with a syntax tree within Tree-sitter's 32-bit
         // offsets, so the tree can always follow it.
         if (self.syntax != null) {
-            const growth = text_transform.growthBound(own.items.items.len) orelse return error.DocumentTooLarge;
+            const growth = text_transform.growthBound(self.selectionSet(id).items.items.len) orelse return error.DocumentTooLarge;
             const length = std.math.add(usize, self.document.len(), growth) catch return error.DocumentTooLarge;
             if (length > std.math.maxInt(u32)) return error.DocumentTooLarge;
         }
+        try self.applyEdit(id, text_transform);
+    }
+
+    /// Erase words or line prefixes at all insertion points as one edit.
+    pub fn erase(self: *Buffer, id: SelectionSetId, deletion: transform.Erase) !void {
+        try self.applyEdit(id, deletion);
+    }
+
+    fn applyEdit(self: *Buffer, id: SelectionSetId, text_transform: anytype) !void {
+        const set = self.selection_sets.getPtr(id).?;
+        const own = &set.selections;
 
         // Reserve what recording needs before editing, so no edit made can
         // be left out of the history. Text transforms never add selections,

@@ -78,6 +78,51 @@ pub const SelectionTransform = union(enum) {
     }
 };
 
+/// Insert-mode deletions can overlap: two cursors may lie in the same
+/// word or on the same line. Merge those cuts before changing their text.
+pub const Erase = enum {
+    word_back,
+    word_forward,
+    line_start,
+
+    fn range(self: Erase, doc: *const Document, cursor: ByteOffset) Range {
+        const target = switch (self) {
+            .word_back => doc.wordBoundary(cursor, false),
+            .word_forward => doc.wordBoundary(cursor, true),
+            .line_start => (doc.lineAt(cursor) catch unreachable).start,
+        };
+        return .{ .start = @min(cursor, target), .end = @max(cursor, target) };
+    }
+
+    pub fn apply(self: Erase, gpa: Allocator, doc: *Document, selections: *Selections, tx: *Transaction) !void {
+        const first = tx.changes.items.len;
+        defer selections.map(doc, tx.changes.items[first..]);
+        var left = selections.items.items;
+        while (left.len > 0) {
+            const last = left.len - 1;
+            var cut = self.range(doc, left[last].cursor(doc));
+            if (cut.start == cut.end) {
+                left = left[0..last];
+                continue;
+            }
+            var start = last;
+            while (start > 0) {
+                const cursor = left[start - 1].cursor(doc);
+                if (self != .word_forward and cursor < cut.start) break;
+                const other = self.range(doc, cursor);
+                if (other.end < cut.start or other.end == other.start) break;
+                cut.start = other.start;
+                start -= 1;
+            }
+            try tx.replace(gpa, doc, cut, "");
+            // Collapse affected cursors at the cut, in original coordinates.
+            // The deferred mapping also covers partially successful edits.
+            @memset(left[start..], Selection.point(cut.start));
+            left = left[0..start];
+        }
+    }
+};
+
 /// At every selection, replaces the text `address` gives with that
 /// selection's text from `text`, then places the selections by `placement`.
 pub const TextTransform = struct {

@@ -5,6 +5,7 @@ const Renderer = @import("renderer.zig").Renderer;
 const Message = @import("renderer.zig").Message;
 const Depth = @import("theme.zig").Depth;
 const Key = fie.key.Key;
+const Prompt = @import("prompt.zig").Prompt;
 
 pub fn run(process: std.process.Init, path: []const u8) !void {
     var editor = fie.editor.Editor.init(process.gpa, process.io, .cwd(), &fie.keymap.default);
@@ -26,6 +27,7 @@ pub fn run(process: std.process.Init, path: []const u8) !void {
     defer renderer.deinit(process.gpa);
     while (true) {
         const event = try term.nextEvent();
+        const cancel = app.prompting and event == .key and editor.keymap.promptAction(event.key) == .cancel;
         const quit = app.dispatch(event, viewport.width) catch |err| failed: {
             app.message = .{ .err = switch (err) {
                 error.UnsavedChanges => "Unsaved changes. Use :w to save or :q! to discard.",
@@ -41,11 +43,18 @@ pub fn run(process: std.process.Init, path: []const u8) !void {
         if (quit) return;
 
         const screen = term.window().screen;
-        renderer.fit(&viewport, screen, app.prompting);
-        viewport.revealCursor(view);
-        try renderer.draw(frame.allocator(), screen, view, &viewport, path, app.message, if (app.prompting) app.command.items else null);
+        const prompt = if (app.prompting) &app.prompt else null;
+        if (screen.height >= 3 and event != .resize and (app.prompting or cancel)) {
+            // Keep the document cells (and their borrowed frame storage)
+            // intact while editing the prompt. No layout or syntax query.
+            renderer.drawBottom(screen, app.message, prompt);
+        } else {
+            _ = frame.reset(.retain_capacity);
+            renderer.fit(&viewport, screen);
+            viewport.revealCursor(view);
+            try renderer.draw(frame.allocator(), screen, view, &viewport, path, app.message, prompt);
+        }
         try term.present();
-        _ = frame.reset(.retain_capacity);
     }
 }
 
@@ -54,11 +63,11 @@ const App = struct {
     editor: *fie.editor.Editor,
     id: fie.editor.ViewId,
     prompting: bool = false,
-    command: std.ArrayList(u8) = .empty,
+    prompt: Prompt = .{ .prefix = ':' },
     message: ?Message = null,
 
     fn deinit(self: *App) void {
-        self.command.deinit(self.editor.gpa);
+        self.prompt.deinit(self.editor.gpa);
     }
 
     /// True only for a successful quit request. A resize is already applied
@@ -70,11 +79,21 @@ const App = struct {
         switch (event) {
             .resize => unreachable,
             .key => |key| {
-                if (self.prompting) return self.promptKey(key);
+                if (self.prompting) {
+                    switch (try self.prompt.handle(self.editor.gpa, self.editor.keymap, key)) {
+                        .editing => return false,
+                        .cancel => self.prompting = false,
+                        .submit => {
+                            self.prompting = false;
+                            return self.execute(self.prompt.text.items);
+                        },
+                    }
+                    return false;
+                }
                 if (key.eql(.char(':')) and view.mode != .insert and view.prefix == null and !view.awaiting_register) {
                     view.clearPending();
                     self.prompting = true;
-                    self.command.clearRetainingCapacity();
+                    self.prompt.reset(':');
                 } else {
                     try self.editor.handle(key, .{ .text_width = width });
                     if (view.wrapped) |dir| self.message = .{ .info = switch (dir) {
@@ -84,10 +103,10 @@ const App = struct {
                 }
             },
             .text, .paste => |text| {
-                if (!std.unicode.utf8ValidateSlice(text)) return error.InvalidUtf8;
                 if (self.prompting) {
-                    try self.command.appendSlice(self.editor.gpa, text);
+                    try self.prompt.insert(self.editor.gpa, text);
                 } else if (event == .paste or view.mode == .insert) {
+                    if (!std.unicode.utf8ValidateSlice(text)) return error.InvalidUtf8;
                     if (std.mem.indexOf(u8, text, "\r\n") != null) {
                         const copy = try self.editor.gpa.dupe(u8, text);
                         defer self.editor.gpa.free(copy);
@@ -99,42 +118,19 @@ const App = struct {
         return false;
     }
 
-    fn promptKey(self: *App, key: Key) !bool {
-        if (key.ctrl or key.alt) return false;
-        switch (key.code) {
-            .escape => self.prompting = false,
-            .backspace => {
-                const bytes = self.command.items;
-                if (bytes.len > 0) {
-                    var start = bytes.len - 1;
-                    while (bytes[start] & 0xc0 == 0x80) start -= 1;
-                    self.command.shrinkRetainingCapacity(start);
-                }
-            },
-            .char => |cp| {
-                var buf: [4]u8 = undefined;
-                const len = try std.unicode.utf8Encode(cp, &buf);
-                try self.command.appendSlice(self.editor.gpa, buf[0..len]);
-            },
-            .enter => {
-                self.prompting = false;
-                const cmd = self.command.items;
-                if (cmd.len == 0) return false;
-                if (std.mem.eql(u8, cmd, "q!")) return true;
-                if (std.mem.eql(u8, cmd, "q")) {
-                    if (self.editor.view(self.id).buffer.document.dirty) return error.UnsavedChanges;
-                    return true;
-                }
-                if (std.mem.eql(u8, cmd, "w") or std.mem.eql(u8, cmd, "wq")) {
-                    try self.editor.save(self.id);
-                    self.message = .{ .info = "Written" };
-                    return cmd.len == 2;
-                }
-                return error.UnknownCommand;
-            },
-            else => {},
+    fn execute(self: *App, cmd: []const u8) !bool {
+        if (cmd.len == 0) return false;
+        if (std.mem.eql(u8, cmd, "q!")) return true;
+        if (std.mem.eql(u8, cmd, "q")) {
+            if (self.editor.view(self.id).buffer.document.dirty) return error.UnsavedChanges;
+            return true;
         }
-        return false;
+        if (std.mem.eql(u8, cmd, "w") or std.mem.eql(u8, cmd, "wq")) {
+            try self.editor.save(self.id);
+            self.message = .{ .info = "Written" };
+            return cmd.len == 2;
+        }
+        return error.UnknownCommand;
     }
 };
 
@@ -179,6 +175,29 @@ test "commands only execute on Enter, and a failed write or dirty quit stays ope
     try press(&app, .char('q'));
     try press(&app, .char('!'));
     try std.testing.expect(try app.dispatch(enter, 40));
+}
+
+test "editing a command does not change the document; Ctrl-[ cancels without running it" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var editor = fie.editor.Editor.init(std.testing.allocator, std.testing.io, tmp.dir, &fie.keymap.default);
+    defer editor.deinit();
+    var app: App = .{ .editor = &editor, .id = try editor.open("note") };
+    defer app.deinit();
+    try press(&app, .char(':'));
+    try press(&app, .char('q'));
+    try press(&app, .ctrlChar('['));
+    try press(&app, .char('i'));
+    try press(&app, .char('x'));
+    try press(&app, .ctrlChar('['));
+    try press(&app, .char(':'));
+    try press(&app, .char('q'));
+    try press(&app, .ctrlChar('a'));
+    try std.testing.expect(!try app.dispatch(.{ .paste = "w" }, 12));
+    try std.testing.expect(try app.dispatch(.{ .key = .{ .code = .enter } }, 12));
+    const saved = try tmp.dir.readFileAlloc(std.testing.io, "note", std.testing.allocator, .unlimited);
+    defer std.testing.allocator.free(saved);
+    try std.testing.expectEqualStrings("x\n", saved);
 }
 
 test "terminal paste respects mode, preserves registers, and writes normalized literal content" {

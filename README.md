@@ -34,7 +34,8 @@ A missing file starts empty and is created on the first write.
   and `N` reverses once. For example, `v2l*` finds the next occurrence of
   three characters, and `3n` moves three matches further.
 - In normal or select mode, `:` opens the command prompt. `Enter` runs
-  the command, Backspace removes a character and `Esc` cancels. `:w`
+  the command and `Esc` cancels. See [line editing](#line-editing) for
+  movement and deletion keys. `:w`
   writes, `:q` quits unless there are unsaved changes, `:wq` writes
   before quitting, and `:q!` discards changes. A failed write keeps the
   editor open.
@@ -48,7 +49,32 @@ A missing file starts empty and is created on the first write.
   line is underlined unless selecting or using multiple cursors.
 - The status line shows the mode, path, `[+]` for unsaved edits, selection
   count, one-based document line and display column, and line endings.
-  Messages last until the next input.
+  It stays on the second row from the bottom. Prompts and messages share
+  the last row; messages last until the next input. On a two-row screen
+  they replace status, and on a one-row screen they replace text.
+
+## Line editing
+
+The [command prompt](src/tui/prompt.zig) and insert mode share these
+[default bindings](src/keymap.zig). In a document, line boundaries are
+logical, not soft wraps. In the prompt, Home and End address the whole
+input. Pasting inserts at the cursor without running commands.
+
+| Key | Action |
+|---|---|
+| `Left` / `Ctrl-b`, `Right` / `Ctrl-f` | Move one Unicode character back or forward |
+| `Home` / `Ctrl-a`, `End` / `Ctrl-e` | Move to the start or end |
+| `Alt-b`, `Alt-f` | Move back or forward one word |
+| `Ctrl-w`, `Alt-d` | Delete back or forward one word |
+| `Ctrl-u` | Delete back to the start |
+| `Backspace` | Delete the preceding character |
+| `Esc`, `Ctrl-[` | Cancel the prompt or leave insert or select mode |
+
+Word commands skip adjacent whitespace, then take one run of the same
+[character class](src/document.zig), never crossing LF. For `foo.bar`,
+`Alt-f` stops after `foo`, then after `.`, then after `bar`. Insert-mode
+deletions act at every cursor and join the typing session's undo step.
+Traditional terminals can send the same byte for `Ctrl-[` and `Esc`.
 
 ## Design principles
 
@@ -220,7 +246,9 @@ background when constructing a theme in code.
   ancestor supplies the entire style when a name has none. Unspecified
   colors fall back to the text style, then to the frontend default.
   The [renderer](src/tui/renderer.zig) queries the visible byte range once
-  per frame for a buffer with syntax, including partially visible tokens.
+  per document redraw for a buffer with syntax, including partially visible
+  tokens. With a dedicated prompt row, opening, editing and cancelling the
+  command prompt redraw just that row.
 - **Known performance issue:** even a cursor-only redraw repeats the
   highlight query when the document and visible byte range haven't changed.
   Keep the current behavior for now. If profiling shows a navigation cost
@@ -533,7 +561,8 @@ The implementation and tests live together in
   text; removing text containing it moves it to the start of the change.
   Undo and redo map anchors from their current positions rather than
   restoring old scroll positions.
-- **Text changes only through `edit`, `undo` and `redo`.** `edit` takes a
+- **Text changes through `edit`, `erase`, `undo` and `redo`.** `erase`
+  combines overlapping insert-mode deletions before editing. `edit` takes a
   `TextTransform` and the id of the selection set it applies at, as one
   undo step. Even on partial failure, every other selection set and all
   anchors follow its changes and the syntax tree is updated before it

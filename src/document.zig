@@ -45,6 +45,20 @@ pub fn classOf(c: u21) CharClass {
     };
 }
 
+/// Insertion-point word stepping in either direction, shared by documents
+/// and prompts. Take adjacent spaces and then one run, never a line break.
+pub const WordRun = struct {
+    class: ?CharClass = null,
+
+    pub fn take(self: *WordRun, c: u21) bool {
+        const kind = classOf(c);
+        if (kind == .line_break) return false;
+        if (self.class) |current| return kind == current;
+        if (kind != .whitespace) self.class = kind;
+        return true;
+    }
+};
+
 pub const Document = struct {
     /// Edit through `Document` so the text stays valid UTF-8 and `version`
     /// and `dirty` stay in step with it.
@@ -173,6 +187,19 @@ pub const Document = struct {
         // UTF-8 continuation bytes have the form 0b10xxxxxx.
         while ((self.rope.byteAt(start) & 0xC0) == 0x80) start -= 1;
         return start;
+    }
+
+    /// Walk from one insertion point to the end of the run in the given
+    /// direction. Unlike a normal-mode word motion, stop between characters.
+    pub fn wordBoundary(self: *const Document, offset: ByteOffset, forward: bool) ByteOffset {
+        var at = offset;
+        var run: WordRun = .{};
+        while (true) {
+            const to = if (forward) self.nextBoundary(at) catch unreachable else self.previousBoundary(at) catch unreachable;
+            if (at == to) return at;
+            if (!run.take(self.charAt(@min(at, to)) catch unreachable)) return at;
+            at = to;
+        }
     }
 
     /// The line holding `offset`, without its LF. An offset at the LF lies at

@@ -42,6 +42,7 @@ pub const Paste = enum { after, before };
 
 pub const BufferAction = union(enum) {
     edit: TextTransform,
+    erase: transform.Erase,
     undo,
     redo,
 };
