@@ -43,6 +43,7 @@ pub const Editor = struct {
     next_view_id: u32 = 0,
     /// The view keys go to; null when no view is open.
     focused: ?ViewId = null,
+    previous: ?ViewId = null,
 
     /// Keep the editor in place after `init`: its views point into it.
     pub fn init(gpa: Allocator, io: std.Io, dir: std.Io.Dir, map: *const Keymap) Editor {
@@ -84,11 +85,8 @@ pub const Editor = struct {
         const absolute = try self.identify(path);
         if (self.files.get(absolute)) |buffer_id| {
             self.gpa.free(absolute);
-            // A buffer goes with its last view, so it has one.
-            const id = for (self.views.keys(), self.views.values()) |id, entry| {
-                if (entry.buffer_id == buffer_id) break id;
-            } else unreachable;
-            self.focused = id;
+            const id = self.viewOf(buffer_id) orelse unreachable;
+            self.focus(id);
             return id;
         }
         errdefer self.gpa.free(absolute);
@@ -123,7 +121,7 @@ pub const Editor = struct {
         self.next_view_id += 1;
         self.buffers.putAssumeCapacityNoClobber(buffer_id, buffer);
         self.views.putAssumeCapacityNoClobber(id, .{ .ptr = view_ptr, .buffer_id = buffer_id });
-        self.focused = id;
+        self.focus(id);
         return id;
     }
 
@@ -133,6 +131,65 @@ pub const Editor = struct {
 
     pub fn bufferId(self: *const Editor, id: ViewId) BufferId {
         return self.views.get(id).?.buffer_id;
+    }
+
+    pub fn viewOf(self: *const Editor, number: BufferId) ?ViewId {
+        for (self.views.keys(), self.views.values()) |id, entry| {
+            if (entry.buffer_id == number) return id;
+        }
+        return null;
+    }
+
+    /// Startup opens paths in order but isn't an interactive focus change.
+    pub fn focusFirst(self: *Editor) void {
+        self.focused = self.views.keys()[0];
+        self.previous = null;
+    }
+
+    pub fn focus(self: *Editor, id: ViewId) void {
+        std.debug.assert(self.views.contains(id));
+        if (self.focused == id) return;
+        if (self.focused) |old| self.view(old).clearPending();
+        self.previous = self.focused;
+        self.focused = id;
+    }
+
+    /// Step through buffers in creation order, not by consecutive ids.
+    pub fn cycle(self: *Editor, direction: enum { next, previous }) void {
+        const current = self.focused orelse return;
+        const ids = self.buffers.keys();
+        const index = self.buffers.getIndex(self.bufferId(current)).?;
+        const to = switch (direction) {
+            .next => (index + 1) % ids.len,
+            .previous => if (index == 0) ids.len - 1 else index - 1,
+        };
+        self.focus(self.viewOf(ids[to]).?);
+    }
+
+    pub fn dirtyCount(self: *const Editor) usize {
+        var count: usize = 0;
+        for (self.buffers.values()) |buffer| {
+            if (buffer.document.dirty) count += 1;
+        }
+        return count;
+    }
+
+    /// Report the first unnamed dirty buffer before any writes. For an
+    /// I/O failure, identify the failed buffer; earlier writes stand.
+    pub fn saveAll(self: *Editor, failed: *BufferId) !void {
+        for (self.buffers.keys(), self.buffers.values()) |number, buffer| {
+            if (buffer.document.dirty and buffer.location == null) {
+                failed.* = number;
+                return error.NoFileName;
+            }
+        }
+        for (self.buffers.keys(), self.buffers.values()) |number, buffer| {
+            if (!buffer.document.dirty) continue;
+            buffer.save(self.io) catch |err| {
+                failed.* = number;
+                return err;
+            };
+        }
     }
 
     /// Save the file of view `id`'s buffer; see `Buffer.save`.
@@ -154,17 +211,32 @@ pub const Editor = struct {
         self.files.putAssumeCapacityNoClobber(absolute, self.bufferId(id));
     }
 
-    /// Remove view `id`. Its buffer goes with its last view, which fails
-    /// with `UnsavedChanges`, removing nothing, while the buffer is dirty,
-    /// unless `force`. When the focused view goes, the newest view left is
-    /// focused.
+    fn lastView(self: *const Editor, entry: OpenView) bool {
+        for (self.views.values()) |other| {
+            if (other.ptr != entry.ptr and other.buffer_id == entry.buffer_id) return false;
+        }
+        return true;
+    }
+
+    /// Check before releasing a viewport that borrows this view's buffer.
+    pub fn checkClose(self: *const Editor, id: ViewId, force: bool) error{UnsavedChanges}!void {
+        const entry = self.views.get(id).?;
+        if (!force and entry.ptr.buffer.document.dirty and self.lastView(entry)) return error.UnsavedChanges;
+    }
+
+    /// Closing a hidden view never moves focus. Prefer the alternate when
+    /// closing the active one, otherwise take its next neighbor, wrapping.
     pub fn close(self: *Editor, id: ViewId, force: bool) error{UnsavedChanges}!void {
+        try self.checkClose(id, force);
         const entry = self.views.get(id).?;
         const buffer = entry.ptr.buffer;
-        const last = for (self.views.values()) |other| {
-            if (other.ptr != entry.ptr and other.buffer_id == entry.buffer_id) break false;
-        } else true;
-        if (last and buffer.document.dirty and !force) return error.UnsavedChanges;
+        const last = self.lastView(entry);
+        if (self.focused == id) {
+            const ids = self.views.keys();
+            const index = self.views.getIndex(id).?;
+            self.focused = self.previous orelse if (ids.len == 1) null else ids[(index + 1) % ids.len];
+            self.previous = null;
+        } else if (self.previous == id) self.previous = null;
 
         entry.ptr.deinit();
         self.gpa.destroy(entry.ptr);
@@ -179,10 +251,6 @@ pub const Editor = struct {
             _ = self.buffers.orderedRemove(entry.buffer_id);
             buffer.deinit();
             self.gpa.destroy(buffer);
-        }
-        if (self.focused == id) {
-            const ids = self.views.keys();
-            self.focused = if (ids.len > 0) ids[ids.len - 1] else null;
         }
     }
 
@@ -397,6 +465,58 @@ test "allocation failure never publishes a partial scratch buffer or file associ
             try std.testing.expectEqual(1, editor.files.count());
         }
     }.firstWrite, .{});
+}
+
+test "cycle in opening order through gaps, prefer alternate on close, otherwise next neighbor" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var editor: Editor = .init(std.testing.allocator, std.testing.io, tmp.dir, &keymap.default);
+    defer editor.deinit();
+    const a = try editor.open("one");
+    const b = try editor.open("two");
+    const c = try editor.open("three");
+    const d = try editor.scratch();
+    editor.focusFirst();
+    try std.testing.expectEqual(a, editor.focused.?);
+    try std.testing.expect(editor.previous == null);
+    try editor.close(a, false);
+    try std.testing.expectEqual(b, editor.focused.?);
+    editor.cycle(.previous);
+    try std.testing.expectEqual(d, editor.focused.?);
+    try editor.saveNew(d, "named");
+    editor.cycle(.next);
+    try std.testing.expectEqual(b, editor.focused.?);
+    try editor.close(c, false);
+    try std.testing.expectEqual(d, editor.previous.?);
+    try editor.close(b, false);
+    try std.testing.expectEqual(d, editor.focused.?);
+    try std.testing.expect(editor.previous == null);
+    editor.cycle(.next);
+    try std.testing.expectEqual(d, editor.focused.?);
+    try std.testing.expect(editor.previous == null);
+}
+
+test "save all stops at the failed write, keeping the saved prefix and dirty remainder" {
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var editor: Editor = .init(gpa, std.testing.io, tmp.dir, &keymap.default);
+    defer editor.deinit();
+    const first = try editor.open("first");
+    const bad = try editor.open("missing/file");
+    const last = try editor.open("last");
+    for ([_]ViewId{ first, bad, last }) |id| try editor.view(id).pasteText("x");
+    var failed: BufferId = undefined;
+    try std.testing.expectError(error.FileNotFound, editor.saveAll(&failed));
+    try std.testing.expectEqual(editor.bufferId(bad), failed);
+    try std.testing.expect(!editor.view(first).buffer.document.dirty);
+    try std.testing.expect(editor.view(bad).buffer.document.dirty);
+    try std.testing.expect(editor.view(last).buffer.document.dirty);
+    try std.testing.expectEqual(last, editor.focused.?);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(std.testing.io, "last", .{}));
+    const bytes = try tmp.dir.readFileAlloc(std.testing.io, "first", gpa, .unlimited);
+    defer gpa.free(bytes);
+    try std.testing.expectEqualStrings("x\n", bytes);
 }
 
 test "Editor opens each file once, in its language" {

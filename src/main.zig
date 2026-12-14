@@ -1,17 +1,20 @@
 const std = @import("std");
 const app = @import("tui/app.zig");
+const fie = @import("fie");
 
 pub const panic = @import("tui/terminal.zig").Panic;
 pub const std_options: std.Options = .{ .log_level = .err };
 
 const usage =
-    \\Usage: fie [file]
+    \\Usage: fie [file ...]
     \\       fie --help
     \\
-    \\Open a UTF-8 file, or start an unnamed scratch buffer without a file.
-    \\Use :w <path> to give a scratch buffer a new file without overwriting.
-    \\i inserts, Esc returns to normal. :w writes, :q quits, :wq writes
-    \\and quits, :q! discards changes. Press Enter to run a command.
+    \\Open UTF-8 files in order, or start an unnamed scratch buffer.
+    \\:e <path> opens, :new creates a scratch buffer. :bn, :bp, :b <id>
+    \\and :b# switch buffers. :bc [id|#] closes one; :bc! discards its edits.
+    \\i inserts, Esc returns to normal. :w writes, :w <path> names a scratch
+    \\buffer. :wa writes all. :q quits, :wq writes one before quitting,
+    \\:wqa writes all and quits, :q! discards all changes. Enter runs a command.
     \\
 ;
 
@@ -19,16 +22,21 @@ pub fn main(init: std.process.Init) !u8 {
     var args = try init.minimal.args.iterateAllocator(init.gpa);
     defer args.deinit();
     _ = args.next();
-    const path = args.next();
-    if (path != null and args.next() != null) {
-        try std.Io.File.stderr().writeStreamingAll(init.io, usage);
-        return 2;
+    var editor = fie.editor.Editor.init(init.gpa, init.io, .cwd(), &fie.keymap.default);
+    defer editor.deinit();
+    while (args.next()) |path| {
+        if (std.mem.eql(u8, path, "--help")) {
+            try std.Io.File.stdout().writeStreamingAll(init.io, usage);
+            return 0;
+        }
+        _ = editor.open(path) catch |err| {
+            std.debug.print("fie: {f}: {s}\n", .{ std.zig.fmtString(path), @errorName(err) });
+            return 1;
+        };
     }
-    if (path != null and std.mem.eql(u8, path.?, "--help")) {
-        try std.Io.File.stdout().writeStreamingAll(init.io, usage);
-        return 0;
-    }
-    app.run(init, path) catch |err| {
+    if (editor.focused == null) _ = try editor.scratch();
+    editor.focusFirst();
+    app.run(init, &editor) catch |err| {
         std.debug.print("fie: {s}\n", .{@errorName(err)});
         return 1;
     };

@@ -24,9 +24,11 @@ and sends keys to the focused view.
 ## Run fie
 
 With Zig 0.17.1, run `zig build run -- src/editor.zig` or `zig build`
-and then `./zig-out/bin/fie [file]`. Run `fie` without a filename for
-an empty scratch buffer, or pass one UTF-8 file or `--help`. A missing
-file starts empty and is created on the first write.
+and then `./zig-out/bin/fie [file ...]`. Without arguments fie opens
+an empty scratch buffer. Pass multiple UTF-8 files to open them in order
+and focus the first. Duplicate paths reuse a buffer. A missing file starts
+empty and is created on the first write. If opening any file fails, fie
+reports its path and exits before entering terminal mode. See `fie --help`.
 
 - Press `i` to insert, `Esc` for normal mode, `v` to select. Move with
   `h`/`j`/`k`/`l` or the arrows. `Ctrl-u` and `Ctrl-d` scroll up and
@@ -37,9 +39,8 @@ file starts empty and is created on the first write.
   for the primary selection, `n` repeats and `N` reverses once.
 - In normal or select mode, `:` opens the command prompt. `Enter` runs
   the command and `Esc` cancels. See [line editing](#line-editing) for
-  movement and deletion keys. `:w` writes, `:q` quits unless there are
-  unsaved changes, `:wq` writes before quitting, and `:q!` discards
-  changes. A failed write keeps the editor open.
+  movement and deletion keys and [buffer commands](#buffer-commands)
+  for opening, switching, saving and closing files.
 - `[scratch N]` is an unnamed buffer. Use `:w notes.tex` or
   `:wq notes.tex` to give it a new file. Without a path, either command
   stays in the prompt with a space ready for the filename. Spaces within
@@ -58,6 +59,36 @@ file starts empty and is created on the first write.
   It stays on the second row from the bottom. Prompts and messages share
   the last row; messages last until the next input. On a two-row screen
   they replace status, and on a one-row screen they replace text.
+
+## Buffer commands
+
+[Commands](src/command.zig) act on the current buffer unless given a
+target. With several buffers, `[N]` before a filename is its stable buffer
+number, not its position. Scratch labels always show their number. `#`
+means the previously focused buffer; initially there is none.
+
+| Command | Action |
+|---|---|
+| `:e <path>` | Open or refocus a file, relative to the working directory or absolute. Spaces in the path are literal. |
+| `:new` | Create a new scratch buffer. Keep the old one even if empty. |
+| `:bn`, `:bp` | Cycle forward or backward in opening order, wrapping at either end. |
+| `:b 3`, `:b#` | Focus buffer 3, or toggle between the current and previous buffers. |
+| `:bc`, `:bc 3`, `:bc #` | Close the current, numbered or previous buffer. `:bc#` also works. Refuse unsaved changes. |
+| `:bc!`, `:bc! 3`, `:bc! #` | Discard changes in the targeted buffer only. |
+| `:w`, `:wa` | Write the current buffer, or all modified buffers. |
+| `:q`, `:q!` | Quit if every buffer is clean, or discard **all** unsaved changes. |
+| `:wq`, `:wqa` | Write the current buffer or all modified buffers, then quit only if all are clean. |
+
+Closing a hidden buffer leaves focus alone. Closing the final buffer exits.
+Each view retains its own selections, mode, history in its buffer, and
+[viewport](#current-viewport-behavior). Returning after a resize reflows
+the text at the new width. Registers and the search pattern remain shared.
+
+Before `:wa` or `:wqa` writes anything, a modified scratch buffer takes
+focus with `:w ` ready for its filename. Name it and repeat the original
+command. Empty, unmodified scratch buffers don't block saving or quitting.
+Writes proceed in opening order and stop at the first failure. Earlier
+successful writes stand; the editor stays open.
 
 ## Line editing
 
@@ -771,4 +802,6 @@ The implementation and tests live together in
 - **A buffer goes with its last view.** `close` removes a view, and its
   buffer when no other view shows it. Closing a dirty buffer's last view
   fails with `UnsavedChanges` unless forced, as Helix's `:q` and `:q!`
-  do. When the focused view goes, the newest view left is focused.
+  do. Closing the focused view returns to the previous one if still open,
+  otherwise to its next neighbor in opening order, wrapping if necessary.
+  Focusing the current view again doesn't change the previous view.

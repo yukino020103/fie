@@ -51,6 +51,14 @@ pub const Renderer = struct {
         self.spans.deinit(gpa);
     }
 
+    pub fn bufferName(frame: Allocator, editor: *fie.editor.Editor, id: fie.editor.ViewId) ![]const u8 {
+        const number = @backingInt(editor.bufferId(id));
+        const file = editor.view(id).buffer.location orelse
+            return std.fmt.allocPrint(frame, "[scratch {d}]", .{number});
+        if (editor.buffers.count() == 1) return file.path;
+        return std.fmt.allocPrint(frame, "[{d}] {s}", .{ number, file.path });
+    }
+
     /// The viewport supplies the same text width for drawing and key dispatch.
     pub fn fit(self: *const Renderer, viewport: *Viewport, screen: *const vaxis.Screen) void {
         const digits = std.fmt.count("{d}", .{viewport.buffer.document.lineCount()});
@@ -140,9 +148,8 @@ pub const Renderer = struct {
                 const text = switch (msg) {
                     .info, .err => |text| text,
                 };
-                // Search feedback is ASCII. Prefer an editable prompt on
-                // narrow screens; abbreviate the feedback before hiding it.
-                const short: []const u8 = if (msg == .err) "No match" else "Wrapped";
+                // Prefer an editable prompt on narrow screens.
+                const short: []const u8 = if (p.prefix == ':') "Name required" else if (msg == .err) "No match" else "Wrapped";
                 const feedback = if (text.len + 8 <= available) text else short;
                 if (feedback.len + 4 <= available) {
                     available -= feedback.len;

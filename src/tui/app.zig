@@ -9,19 +9,13 @@ const Prompt = @import("prompt.zig").Prompt;
 const Session = @import("search.zig").Session;
 const Overlay = @import("renderer.zig").Overlay;
 
-pub fn run(process: std.process.Init, path: ?[]const u8) !void {
-    var editor = fie.editor.Editor.init(process.gpa, process.io, .cwd(), &fie.keymap.default);
-    defer editor.deinit();
-    const id = if (path) |name| try editor.open(name) else try editor.scratch();
-    const view = editor.view(id);
-    var label: [std.fmt.count("[scratch {d}]", .{std.math.maxInt(u32)})]u8 = undefined;
-    const scratch = if (path == null)
-        std.fmt.bufPrint(&label, "[scratch {d}]", .{@backingInt(editor.bufferId(id))}) catch unreachable
-    else
-        "";
-    var app = try App.init(&editor, id);
+const ViewId = fie.editor.ViewId;
+const BufferId = fie.editor.BufferId;
+const Viewport = fie.viewport.Viewport;
+
+pub fn run(process: std.process.Init, editor: *fie.editor.Editor) !void {
+    var app = try App.init(editor);
     defer app.deinit();
-    const viewport = &app.viewport;
     var frame = std.heap.ArenaAllocator.init(process.gpa);
     defer frame.deinit();
     var term: terminal.Terminal = undefined;
@@ -34,9 +28,14 @@ pub fn run(process: std.process.Init, path: ?[]const u8) !void {
     while (true) {
         const event = try term.nextEvent();
         const quit = app.dispatch(event) catch |err| failed: {
-            app.message = .{ .err = switch (err) {
-                error.UnsavedChanges => "Unsaved changes. Use :w to save or :q! to discard.",
-                error.UnknownCommand => "Unknown command. Use :w, :q, :wq or :q!",
+            if (app.message == null) app.message = .{ .err = switch (err) {
+                error.UnsavedChanges => "Unsaved changes. Use :wa to save or :q! to discard all.",
+                error.UnknownCommand => "Unknown command.",
+                error.MissingFilename => "Use :e <path> to open a file.",
+                error.InvalidBufferNumber, error.MissingBufferNumber => "Expected a positive buffer number or #.",
+                error.NoSuchBuffer => "No such buffer.",
+                error.NoAlternate => "No previous buffer.",
+                error.UnexpectedArgument => "Unexpected argument.",
                 error.AlreadyNamed => "This buffer already has a file. Use :w to save it.",
                 error.FileAlreadyOpen => "That file is already open. Choose a new path.",
                 error.PathAlreadyExists => "Path already exists. Choose a new path.",
@@ -50,7 +49,6 @@ pub fn run(process: std.process.Init, path: ?[]const u8) !void {
             } };
             break :failed false;
         };
-        // The viewport must release its anchor before the editor frees the buffer.
         if (quit) return;
 
         const screen = term.window().screen;
@@ -59,10 +57,12 @@ pub fn run(process: std.process.Init, path: ?[]const u8) !void {
             renderer.drawBottom(screen, app.message, overlay.prompt);
         } else {
             _ = frame.reset(.retain_capacity);
+            const viewport = app.viewport();
+            const id = editor.focused.?;
             renderer.fit(viewport, screen);
             app.reveal();
-            const name = if (view.buffer.location) |file| file.path else scratch;
-            try renderer.draw(frame.allocator(), screen, view, viewport, name, app.message, overlay);
+            const name = try Renderer.bufferName(frame.allocator(), editor, id);
+            try renderer.draw(frame.allocator(), screen, editor.view(id), viewport, name, app.message, overlay);
         }
         try term.present();
     }
@@ -71,25 +71,52 @@ pub fn run(process: std.process.Init, path: ?[]const u8) !void {
 /// A prompt takes input focus without changing the document mode.
 const App = struct {
     editor: *fie.editor.Editor,
-    id: fie.editor.ViewId,
-    viewport: fie.viewport.Viewport,
+    viewports: std.AutoArrayHashMapUnmanaged(ViewId, Viewport) = .empty,
+    feedback: std.ArrayList(u8) = .empty,
     focus: union(enum) { document, command, search: Session } = .document,
     prompt: Prompt = .{ .prefix = ':' },
     message: ?Message = null,
     bottom_only: bool = false,
 
-    fn init(editor: *fie.editor.Editor, id: fie.editor.ViewId) !App {
-        return .{
-            .editor = editor,
-            .id = id,
-            .viewport = try .init(editor.view(id).buffer, 0, 0),
-        };
+    fn init(editor: *fie.editor.Editor) !App {
+        var app: App = .{ .editor = editor };
+        errdefer app.deinit();
+        try app.viewports.ensureTotalCapacity(editor.gpa, editor.views.count());
+        for (editor.views.keys()) |id| try app.attach(id);
+        return app;
     }
 
     fn deinit(self: *App) void {
         if (self.focus == .search) self.focus.search.deinit();
-        self.viewport.deinit();
+        for (self.viewports.values()) |*vp| vp.deinit();
+        self.viewports.deinit(self.editor.gpa);
+        self.feedback.deinit(self.editor.gpa);
         self.prompt.deinit(self.editor.gpa);
+    }
+
+    fn attach(self: *App, id: ViewId) !void {
+        const vp = try Viewport.init(self.editor.view(id).buffer, 0, 0);
+        self.viewports.putAssumeCapacityNoClobber(id, vp);
+    }
+
+    // A search session borrows this pointer. Only document commands may
+    // grow or shrink the map, never a prompt while a preview is active.
+    fn viewport(self: *App) *Viewport {
+        return self.viewports.getPtr(self.editor.focused.?).?;
+    }
+
+    fn open(self: *App, path: ?[]const u8) !void {
+        const editor = self.editor;
+        const previous = editor.previous;
+        try self.viewports.ensureUnusedCapacity(editor.gpa, 1);
+        const id = if (path) |name| try editor.open(name) else try editor.scratch();
+        if (self.viewports.contains(id)) return;
+        errdefer {
+            // Only a newly created, clean view can reach this point.
+            editor.close(id, true) catch unreachable;
+            editor.previous = previous;
+        }
+        try self.attach(id);
     }
 
     fn overlay(self: *const App) Overlay {
@@ -100,13 +127,14 @@ const App = struct {
     }
 
     fn reveal(self: *App) void {
+        const vp = self.viewport();
         if (self.focus == .search) {
             const session = &self.focus.search;
             if (session.result == .found) {
                 const set = &session.preview;
-                self.viewport.revealPosition(set.items.items[set.primary].cursor(&self.viewport.buffer.document));
+                vp.revealPosition(set.items.items[set.primary].cursor(&vp.buffer.document));
             }
-        } else self.viewport.revealCursor(self.editor.view(self.id));
+        } else vp.revealCursor(self.editor.view(self.editor.focused.?));
     }
 
     fn wrapMessage(direction: fie.search.Direction) Message {
@@ -187,7 +215,7 @@ const App = struct {
         if (self.focus != .document) return self.promptEvent(event);
 
         self.message = null;
-        const view = self.editor.view(self.id);
+        const view = self.editor.view(self.editor.focused.?);
         switch (event) {
             .resize => unreachable,
             .key => |key| {
@@ -201,10 +229,10 @@ const App = struct {
                         self.focus = .command;
                         self.bottom_only = true;
                     } else {
-                        self.focus = .{ .search = try Session.init(view, &self.viewport, if (key.code.char == '/') .forward else .backward, count) };
+                        self.focus = .{ .search = try Session.init(view, self.viewport(), if (key.code.char == '/') .forward else .backward, count) };
                     }
                 } else {
-                    try self.editor.handle(key, .{ .viewport = &self.viewport });
+                    try self.editor.handle(key, .{ .viewport = self.viewport() });
                     if (view.wrapped) |dir| self.message = wrapMessage(dir);
                 }
             },
@@ -222,34 +250,112 @@ const App = struct {
         return false;
     }
 
-    fn execute(self: *App, cmd: []const u8) !bool {
-        if (cmd.len == 0) return false;
-        if (std.mem.eql(u8, cmd, "q!")) return true;
-        if (std.mem.eql(u8, cmd, "q")) {
-            if (self.editor.view(self.id).buffer.document.dirty) return error.UnsavedChanges;
-            return true;
-        }
-        const split = std.mem.findAny(u8, cmd, " \t") orelse cmd.len;
-        const name = cmd[0..split];
-        const quit = std.mem.eql(u8, name, "wq");
-        if (!quit and !std.mem.eql(u8, name, "w")) return error.UnknownCommand;
+    fn resolve(self: *App, target: fie.command.Target) !ViewId {
+        return switch (target) {
+            .current => self.editor.focused.?,
+            .alternate => self.editor.previous orelse error.NoAlternate,
+            .number => |number| self.editor.viewOf(number) orelse error.NoSuchBuffer,
+        };
+    }
 
-        // Only the separator is syntax. Spaces within a path are literal.
-        const path = std.mem.trimStart(u8, cmd[split..], " \t");
-        if (path.len != 0) {
-            if (std.mem.findAny(u8, path, "\r\n") != null) return error.BadPathName;
-            try self.editor.saveNew(self.id, path);
-        } else if (self.editor.view(self.id).buffer.location == null) {
-            self.prompt.reset(':');
-            try self.prompt.insert(self.editor.gpa, if (quit) "wq " else "w ");
-            self.focus = .command;
-            self.bottom_only = true;
-            return false;
+    fn report(self: *App, comptime format: []const u8, args: anytype) void {
+        self.feedback.clearRetainingCapacity();
+        self.feedback.print(self.editor.gpa, format, args) catch return;
+        self.message = .{ .err = self.feedback.items };
+    }
+
+    fn describeBuffer(self: *App, number: BufferId) !void {
+        const buffer = self.editor.buffers.get(number).?;
+        if (buffer.location) |file| {
+            try self.feedback.print(self.editor.gpa, "[{d}] {s}", .{ @backingInt(number), file.path });
         } else {
-            try self.editor.save(self.id);
+            try self.feedback.print(self.editor.gpa, "[scratch {d}]", .{@backingInt(number)});
         }
-        self.message = .{ .info = "Written" };
-        return quit;
+    }
+
+    fn safeQuit(self: *App) !bool {
+        const count = self.editor.dirtyCount();
+        if (count == 0) return true;
+        const gpa = self.editor.gpa;
+        self.feedback.clearRetainingCapacity();
+        try self.feedback.appendSlice(gpa, "Unsaved changes: ");
+        var first: ?BufferId = null;
+        for (self.editor.buffers.keys(), self.editor.buffers.values()) |number, buffer| {
+            if (!buffer.document.dirty) continue;
+            if (first == null) first = number else try self.feedback.appendSlice(gpa, ", ");
+            try self.describeBuffer(number);
+            if (count > 1 and self.feedback.items.len > self.viewport().width) {
+                self.feedback.clearRetainingCapacity();
+                try self.feedback.print(gpa, "{d} unsaved buffers, first: ", .{count});
+                try self.describeBuffer(first.?);
+                break;
+            }
+        }
+        self.message = .{ .err = self.feedback.items };
+        return error.UnsavedChanges;
+    }
+
+    fn askFilename(self: *App, quit: bool) !void {
+        self.prompt.reset(':');
+        try self.prompt.insert(self.editor.gpa, if (quit) "wq " else "w ");
+        self.focus = .command;
+    }
+
+    fn execute(self: *App, cmd: []const u8) !bool {
+        self.message = null;
+        const editor = self.editor;
+        const id = editor.focused.?;
+        switch (try fie.command.parse(cmd)) {
+            .empty => {},
+            .open => |path| self.open(path) catch |err| {
+                self.report("Cannot open {s}: {s}", .{ path, @errorName(err) });
+                return err;
+            },
+            .new => try self.open(null),
+            .next => editor.cycle(.next),
+            .previous => editor.cycle(.previous),
+            .focus => |target| editor.focus(try self.resolve(target)),
+            .close => |close| {
+                const target = try self.resolve(close.target);
+                editor.checkClose(target, close.force) catch |err| {
+                    const number = @backingInt(editor.bufferId(target));
+                    self.report("Unsaved changes in [{d}]. Use :b {d} then :w, or :bc! {d} to discard.", .{ number, number, number });
+                    return err;
+                };
+                self.viewports.getPtr(target).?.deinit();
+                _ = self.viewports.swapRemove(target);
+                editor.close(target, close.force) catch unreachable;
+                return editor.focused == null;
+            },
+            .quit => |q| return if (q.force) true else self.safeQuit(),
+            .write => |write| {
+                if (write.path) |path| {
+                    try editor.saveNew(id, path);
+                } else if (editor.view(id).buffer.location == null) {
+                    try self.askFilename(write.quit);
+                    return false;
+                } else try editor.save(id);
+                if (write.quit) return self.safeQuit();
+                self.message = .{ .info = "Written" };
+            },
+            .write_all => |write| {
+                var failed: BufferId = undefined;
+                editor.saveAll(&failed) catch |err| {
+                    if (err == error.NoFileName) {
+                        editor.focus(editor.viewOf(failed).?);
+                        try self.askFilename(false);
+                        self.message = .{ .info = "Name scratch buffer, then repeat save all" };
+                        return false;
+                    }
+                    const file = editor.buffers.get(failed).?.location.?;
+                    self.report("Write failed [{d}] {s}: {s}", .{ @backingInt(failed), file.path, @errorName(err) });
+                    return err;
+                };
+                if (write.quit) return true;
+                self.message = .{ .info = "All changes written" };
+            },
+        }
+        return false;
     }
 };
 
@@ -262,15 +368,165 @@ fn press(app: *App, key: Key) !void {
     try std.testing.expect(!try app.dispatch(.{ .key = key }));
 }
 
+test "number and alternate close protect hidden edits and preserve the active view and viewport" {
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var editor = fie.editor.Editor.init(gpa, std.testing.io, tmp.dir, &fie.keymap.default);
+    defer editor.deinit();
+    const a = try editor.open("one");
+    const b = try editor.open("two");
+    const c = try editor.open("three");
+    editor.focusFirst();
+    var app = try App.init(&editor);
+    defer app.deinit();
+    try std.testing.expectError(error.NoAlternate, app.execute("bc#"));
+    try editor.view(a).pasteText("unsaved");
+    _ = try app.execute("bn");
+    try std.testing.expectEqual(b, editor.focused.?);
+    try editor.view(b).pasteText("second");
+    _ = try app.execute("bn");
+    try std.testing.expectEqual(c, editor.focused.?);
+    try editor.view(c).pasteText("a\nb\nc\n");
+    const current = editor.view(c).buffer;
+    current.setAnchor(app.viewport().anchor, 2);
+
+    try std.testing.expectError(error.UnsavedChanges, app.execute("bc 1"));
+    try std.testing.expectError(error.UnsavedChanges, app.execute("bc #"));
+    try std.testing.expectError(error.UnsavedChanges, app.execute("bc"));
+    try std.testing.expectEqual(3, app.viewports.count());
+    try std.testing.expectEqual(b, editor.previous.?);
+    try std.testing.expect(!try app.execute("bc! 1"));
+    try std.testing.expectEqual(c, editor.focused.?);
+    try std.testing.expectEqual(b, editor.previous.?);
+    try std.testing.expectError(error.NoSuchBuffer, app.execute("bc! 1"));
+    try std.testing.expect(!try app.execute("bc! #"));
+    try std.testing.expectError(error.NoAlternate, app.execute("b#"));
+    try std.testing.expectEqual(c, editor.focused.?);
+    try std.testing.expectEqual(2, current.anchor(app.viewport().anchor));
+    try std.testing.expect(current.document.dirty);
+    try std.testing.expectEqual(1, app.viewports.count());
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(std.testing.io, "one", .{}));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(std.testing.io, "two", .{}));
+    try std.testing.expect(try app.execute("bc! 3"));
+    try std.testing.expect(editor.focused == null and app.viewports.count() == 0);
+}
+
+test "switching retains per-view state, shared search and registers; failed open preserves focus" {
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    try tmp.dir.writeFile(io, .{ .sub_path = "日 notes", .data = "x\nb\nx\n" });
+    try tmp.dir.symLink(io, "日 notes", "alias", .{});
+    try tmp.dir.writeFile(io, .{ .sub_path = "bad", .data = "\xff" });
+    var editor = fie.editor.Editor.init(gpa, io, tmp.dir, &fie.keymap.default);
+    defer editor.deinit();
+    const scratch = try editor.scratch();
+    var app = try App.init(&editor);
+    defer app.deinit();
+    _ = try app.execute("e 日 notes");
+    const notes = editor.focused.?;
+    try press(&app, .char('y'));
+    try press(&app, .char('*'));
+    try press(&app, .char('v'));
+    const file = editor.view(notes).buffer;
+    file.setAnchor(app.viewport().anchor, 2);
+    _ = try app.execute("e alias");
+    try std.testing.expectEqual(scratch, editor.previous.?);
+    try std.testing.expectEqual(2, app.viewports.count());
+    try std.testing.expectError(error.InvalidUtf8, app.execute("e bad"));
+    try std.testing.expectEqual(notes, editor.focused.?);
+    try std.testing.expectEqual(scratch, editor.previous.?);
+    _ = try app.execute("b#");
+    try std.testing.expectEqual(scratch, editor.focused.?);
+    try press(&app, .char('p'));
+    try std.testing.expectEqual('x', app.viewport().buffer.document.rope.byteAt(0));
+    try press(&app, .char('n'));
+    try press(&app, .char('u'));
+    try std.testing.expectEqual(0, app.viewport().buffer.document.len());
+    _ = try app.execute("b#");
+    try std.testing.expectEqual(notes, editor.focused.?);
+    try std.testing.expectEqual(fie.view.Mode.select, editor.view(notes).mode);
+    try std.testing.expectEqual(2, file.anchor(app.viewport().anchor));
+    try std.testing.expectEqual(4, editor.view(notes).selectionSet().items.items[0].cursor(&file.document));
+    try std.testing.expectEqual(0, file.history.entries.items.len);
+    _ = try app.execute("b 1");
+    try std.testing.expect(!try app.execute("bc#"));
+    try std.testing.expectEqual(scratch, editor.focused.?);
+    try std.testing.expect(try app.execute("bc"));
+}
+
+test "save all asks for a scratch name before writing anything and safe quit checks hidden buffers" {
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var editor = fie.editor.Editor.init(gpa, std.testing.io, tmp.dir, &fie.keymap.default);
+    defer editor.deinit();
+    const first = try editor.open("first");
+    var app = try App.init(&editor);
+    defer app.deinit();
+    try editor.view(first).pasteText("draft");
+    _ = try app.execute("new");
+    const scratch = editor.focused.?;
+    try editor.view(scratch).pasteText("notes");
+    _ = try app.execute("new");
+    app.viewport().width = 100;
+    try std.testing.expectError(error.UnsavedChanges, app.execute("q"));
+    try std.testing.expectEqualStrings("Unsaved changes: [1] first, [scratch 2]", app.message.?.err);
+    try std.testing.expect(try app.execute("q!"));
+    try std.testing.expect(!try app.execute("wqa"));
+    try std.testing.expectEqual(scratch, editor.focused.?);
+    try std.testing.expectEqualStrings("w ", app.prompt.text.items);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(std.testing.io, "first", .{}));
+    try std.testing.expect(!try app.dispatch(.{ .paste = "saved notes" }));
+    try press(&app, .{ .code = .enter });
+    try std.testing.expectError(error.UnsavedChanges, app.execute("wq"));
+    try std.testing.expectEqual(1, editor.dirtyCount());
+    _ = try app.execute("bp");
+    try std.testing.expectEqual(first, editor.focused.?);
+    try std.testing.expect(!try app.execute("wa"));
+    try std.testing.expectEqual(0, editor.dirtyCount());
+    const contents = try tmp.dir.readFileAlloc(std.testing.io, "first", gpa, .unlimited);
+    defer gpa.free(contents);
+    try std.testing.expectEqualStrings("draft\n", contents);
+    try std.testing.expect(try app.execute("wqa"));
+}
+
+test "opening and viewport registration roll back together on allocation failure" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, struct {
+        fn openView(gpa: std.mem.Allocator, dir: std.Io.Dir) !void {
+            var editor = fie.editor.Editor.init(gpa, std.testing.io, dir, &fie.keymap.default);
+            defer editor.deinit();
+            const a = try editor.scratch();
+            const b = try editor.scratch();
+            var app = try App.init(&editor);
+            defer app.deinit();
+            app.open("new.txt") catch |err| {
+                try std.testing.expectEqual(b, editor.focused.?);
+                try std.testing.expectEqual(a, editor.previous.?);
+                try std.testing.expectEqual(2, editor.buffers.count());
+                try std.testing.expectEqual(2, app.viewports.count());
+                try std.testing.expectEqual(0, editor.files.count());
+                try std.testing.expectEqual(1, editor.view(b).buffer.anchors.count());
+                return err;
+            };
+        }
+    }.openView, .{tmp.dir});
+}
+
 test "empty search closes silently, reuses a saved pattern, and keeps a failed pattern editable" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "a", .data = "abc abc abc" });
     var editor = fie.editor.Editor.init(std.testing.allocator, std.testing.io, tmp.dir, &fie.keymap.default);
     defer editor.deinit();
-    var app = try App.init(&editor, try editor.open("a"));
+    _ = try editor.open("a");
+    var app = try App.init(&editor);
     defer app.deinit();
-    const view = editor.view(app.id);
+    const view = editor.view(editor.focused.?);
     const enter: Key = .{ .code = .enter };
     const Selection = fie.selection.Selection;
     for ("/?") |prefix| {
@@ -322,10 +578,11 @@ test "preview refinement and cancellation restore committed selections, highligh
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "a", .data = "x\nx\ncat\n1\n2\n3\n4\ncar" });
     var editor = fie.editor.Editor.init(std.testing.allocator, std.testing.io, tmp.dir, &fie.keymap.default);
     defer editor.deinit();
-    var app = try App.init(&editor, try editor.open("a"));
+    _ = try editor.open("a");
+    var app = try App.init(&editor);
     defer app.deinit();
-    const view = editor.view(app.id);
-    const vp = &app.viewport;
+    const view = editor.view(editor.focused.?);
+    const vp = app.viewport();
     vp.width = 10;
     vp.height = 3;
     try press(&app, .char('*'));
@@ -361,9 +618,10 @@ test "confirmation recomputes after edits and merges only the preview until Ente
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "a", .data = "ab 日 end 日" });
     var editor = fie.editor.Editor.init(std.testing.allocator, std.testing.io, tmp.dir, &fie.keymap.default);
     defer editor.deinit();
-    var app = try App.init(&editor, try editor.open("a"));
+    _ = try editor.open("a");
+    var app = try App.init(&editor);
     defer app.deinit();
-    const view = editor.view(app.id);
+    const view = editor.view(editor.focused.?);
     try view.buffer.addSelection(view.selections, .point(1));
     try press(&app, .char('/'));
     try press(&app, .char('日'));
@@ -389,7 +647,8 @@ test "scratch writes prompt for a literal path and respect quit only after succe
     defer tmp.cleanup();
     var editor = fie.editor.Editor.init(gpa, std.testing.io, tmp.dir, &fie.keymap.default);
     defer editor.deinit();
-    var app = try App.init(&editor, try editor.scratch());
+    _ = try editor.scratch();
+    var app = try App.init(&editor);
     defer app.deinit();
     const enter: terminal.Event = .{ .key = .{ .code = .enter } };
     try press(&app, .char('i'));
@@ -425,7 +684,8 @@ test "commands only execute on Enter, and a failed write or dirty quit stays ope
     defer tmp.cleanup();
     var editor = fie.editor.Editor.init(gpa, std.testing.io, tmp.dir, &fie.keymap.default);
     defer editor.deinit();
-    var app = try App.init(&editor, try editor.open("missing/file"));
+    _ = try editor.open("missing/file");
+    var app = try App.init(&editor);
     defer app.deinit();
     const enter: terminal.Event = .{ .key = .{ .code = .enter } };
     try press(&app, .char('i'));
@@ -443,7 +703,7 @@ test "commands only execute on Enter, and a failed write or dirty quit stays ope
     try press(&app, .char('w'));
     try press(&app, .char('q'));
     try std.testing.expectError(error.FileNotFound, app.dispatch(enter));
-    try std.testing.expect(editor.view(app.id).buffer.document.dirty);
+    try std.testing.expect(editor.view(editor.focused.?).buffer.document.dirty);
     try press(&app, .char(':'));
     try std.testing.expect(!try app.dispatch(.{ .paste = "q!" }));
     try press(&app, .{ .code = .escape });
@@ -458,7 +718,8 @@ test "editing a command does not change the document; Ctrl-[ cancels without run
     defer tmp.cleanup();
     var editor = fie.editor.Editor.init(std.testing.allocator, std.testing.io, tmp.dir, &fie.keymap.default);
     defer editor.deinit();
-    var app = try App.init(&editor, try editor.open("note"));
+    _ = try editor.open("note");
+    var app = try App.init(&editor);
     defer app.deinit();
     try press(&app, .char(':'));
     try press(&app, .char('q'));
@@ -483,11 +744,12 @@ test "terminal paste respects mode, preserves registers, and writes normalized l
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "note", .data = "ab\n" });
     var editor = fie.editor.Editor.init(gpa, std.testing.io, tmp.dir, &fie.keymap.default);
     defer editor.deinit();
-    var app = try App.init(&editor, try editor.open("note"));
+    _ = try editor.open("note");
+    var app = try App.init(&editor);
     defer app.deinit();
     try press(&app, .char('y'));
     try std.testing.expect(!try app.dispatch(.{ .paste = ":q!\r\n" }));
-    const view = editor.view(app.id);
+    const view = editor.view(editor.focused.?);
     const doc = &view.buffer.document;
     const pasted = try doc.slice(.{ .start = 0, .end = doc.len() }, gpa);
     defer gpa.free(pasted);
