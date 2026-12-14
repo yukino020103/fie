@@ -389,6 +389,14 @@ fn mapOffset(offset: ByteOffset, change: Change, bias: Bias) ByteOffset {
     return offset - change.old_end + change.new_end;
 }
 
+/// Track a position without widening it into a selection. Text inserted
+/// exactly at the position stays after it.
+pub fn mapAnchor(offset: ByteOffset, changes: []const Change) ByteOffset {
+    var at = offset;
+    for (changes) |change| at = mapOffset(at, change, .before);
+    return at;
+}
+
 /// One or more selections over one document, sorted by start, none
 /// overlapping. Each is at least one character wide, except an empty
 /// selection at the end of the text. Selections that overlap merge, and so do

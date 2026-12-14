@@ -14,6 +14,7 @@ pub const view = @import("view.zig");
 pub const register = @import("register.zig");
 pub const width = @import("width.zig");
 pub const layout = @import("layout.zig");
+pub const viewport = @import("viewport.zig");
 pub const language = @import("language.zig");
 pub const editor = @import("editor.zig");
 const std = @import("std");
@@ -35,6 +36,7 @@ test {
     _ = register;
     _ = width;
     _ = layout;
+    _ = viewport;
     _ = language;
     _ = editor;
 }

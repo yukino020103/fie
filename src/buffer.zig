@@ -2,6 +2,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const document = @import("document.zig");
 const Document = document.Document;
+const ByteOffset = document.ByteOffset;
 const Range = document.Range;
 const Change = document.Change;
 const Highlight = @import("highlight.zig").Highlight;
@@ -23,6 +24,9 @@ const width = @import("width.zig");
 /// One selection set in a `Buffer`. Ids are never reused.
 pub const SelectionSetId = enum(u32) { _ };
 
+/// One independently tracked position in a buffer. Ids are never reused.
+pub const AnchorId = enum(u32) { _ };
+
 /// A selection set and whether its edits join one undo step.
 const SelectionSet = struct {
     selections: Selections,
@@ -37,9 +41,8 @@ const SelectionSet = struct {
 };
 
 /// A document and everything that follows its edits: its syntax tree, when
-/// it has a language, and one selection set per view or agent. Change its
-/// text only through `edit`, `undo` and `redo`, which pass every change to
-/// all of them.
+/// it has a language, one selection set per view or agent, and any tracked
+/// anchors. Change its text only through `edit`, `undo` and `redo`.
 pub const Buffer = struct {
     gpa: Allocator,
     /// Read it freely; change it only through `edit`, `undo` and `redo`.
@@ -48,6 +51,8 @@ pub const Buffer = struct {
     syntax: ?Syntax,
     selection_sets: std.array_hash_map.Auto(SelectionSetId, SelectionSet),
     next_id: u32,
+    anchors: std.array_hash_map.Auto(AnchorId, ByteOffset) = .empty,
+    next_anchor_id: u32 = 0,
     /// The edits being made, kept between edits for their capacity.
     tx: Transaction,
     history: History,
@@ -149,12 +154,38 @@ pub const Buffer = struct {
     pub fn deinit(self: *Buffer) void {
         for (self.selection_sets.values()) |*set| set.selections.deinit(self.gpa);
         self.selection_sets.deinit(self.gpa);
+        self.anchors.deinit(self.gpa);
         self.tx.deinit(self.gpa);
         self.history.deinit(self.gpa);
         if (self.syntax) |*syn| syn.deinit(self.gpa);
         if (self.location) |location| self.gpa.free(location.path);
         self.document.deinit();
         self.* = undefined;
+    }
+
+    /// Track a code-point boundary through every edit, staying before
+    /// text inserted at that position. Anchors are not history snapshots.
+    pub fn addAnchor(self: *Buffer, offset: ByteOffset) Allocator.Error!AnchorId {
+        if (std.debug.runtime_safety) _ = self.document.nextBoundary(offset) catch unreachable;
+        const id: AnchorId = @fromBackingInt(self.next_anchor_id);
+        try self.anchors.putNoClobber(self.gpa, id, offset);
+        self.next_anchor_id += 1;
+        return id;
+    }
+
+    pub fn removeAnchor(self: *Buffer, id: AnchorId) void {
+        const removed = self.anchors.swapRemove(id);
+        std.debug.assert(removed);
+    }
+
+    pub fn anchor(self: *const Buffer, id: AnchorId) ByteOffset {
+        return self.anchors.get(id).?;
+    }
+
+    /// Move a registered anchor to another code-point boundary.
+    pub fn setAnchor(self: *Buffer, id: AnchorId, offset: ByteOffset) void {
+        if (std.debug.runtime_safety) _ = self.document.nextBoundary(offset) catch unreachable;
+        self.anchors.getPtr(id).?.* = offset;
     }
 
     /// Add a selection set holding `initial`, whose offsets must be
@@ -345,9 +376,10 @@ pub const Buffer = struct {
         return result;
     }
 
-    /// Pass the edits in `tx` to every selection set but `author`'s, which
-    /// the edit placed itself, and to the syntax tree.
+    /// All anchors and the syntax tree follow every edit. Only the author's
+    /// selections are exempt: the edit placed them itself.
     fn follow(self: *Buffer, author: ?SelectionSetId) void {
+        for (self.anchors.values()) |*at| at.* = selection.mapAnchor(at.*, self.tx.changes.items);
         for (self.selection_sets.keys(), self.selection_sets.values()) |id, *set| {
             if (author != null and id == author.?) continue;
             set.selections.map(&self.document, self.tx.changes.items);
@@ -449,6 +481,43 @@ test "Buffer moves one selection set and edits text without a language" {
     try std.testing.expectError(error.InvalidRange, buffer.highlights(.{ .start = 0, .end = 3 }, &spans));
 }
 
+test "anchors follow edits and replay from their current positions, not snapshots" {
+    var buffer = try Buffer.init(std.testing.allocator, "abcdef", null);
+    defer buffer.deinit();
+    const own = try buffer.addSelectionSet(.{ .anchor = 1, .head = 4 });
+    const before = try buffer.addAnchor(0);
+    const start = try buffer.addAnchor(1);
+    const inside = try buffer.addAnchor(2);
+    const end = try buffer.addAnchor(4);
+    const after = try buffer.addAnchor(5);
+
+    try buffer.edit(own, .insert("日"));
+    try std.testing.expectEqual(0, buffer.anchor(before));
+    try std.testing.expectEqual(1, buffer.anchor(start));
+    try std.testing.expectEqual(5, buffer.anchor(inside));
+    try std.testing.expectEqual(7, buffer.anchor(end));
+    try std.testing.expectEqual(8, buffer.anchor(after));
+
+    try buffer.edit(own, .delete);
+    try std.testing.expectEqual(4, buffer.anchor(inside));
+    try std.testing.expectEqual(4, buffer.anchor(end));
+    try std.testing.expectEqual(5, buffer.anchor(after));
+
+    // Moving the anchor between edits is not itself an undo step.
+    buffer.setAnchor(after, 6);
+    try buffer.undo();
+    try std.testing.expectEqual(4, buffer.anchor(inside));
+    try std.testing.expectEqual(9, buffer.anchor(after));
+    try buffer.undo();
+    try std.testing.expectEqual(1, buffer.anchor(inside));
+    try std.testing.expectEqual(6, buffer.anchor(after));
+    try buffer.redo();
+    try std.testing.expectEqual(1, buffer.anchor(inside));
+    try std.testing.expectEqual(9, buffer.anchor(after));
+    try buffer.redo();
+    try std.testing.expectEqual(6, buffer.anchor(after));
+}
+
 test "Buffer keeps every observer in step when an edit fails" {
     const gpa = std.testing.allocator;
     var grammar = try Grammar.init(gpa, zig_language.tree_sitter(), zig_highlights);
@@ -463,6 +532,7 @@ test "Buffer keeps every observer in step when an edit fails" {
             for (at, "abcd") |offset, mark| text[offset + 1] = mark;
             var buffer = try Buffer.init(alloc, &text, language);
             defer buffer.deinit();
+            const tracked = try buffer.addAnchor(at[3] + 1);
             const own = try buffer.addSelectionSet(.point(at[0]));
             const other = try buffer.addSelectionSet(.point(at[0] + 1));
             for (at[1..]) |offset| {
@@ -472,6 +542,7 @@ test "Buffer keeps every observer in step when an edit fails" {
 
             const typed: [600]u8 = @splat('x');
             const result = buffer.edit(own, .insert(&typed));
+            try std.testing.expectEqual('d', buffer.document.rope.byteAt(buffer.anchor(tracked)));
             try std.testing.expectEqual(buffer.document.version, buffer.syntax.?.version);
             try std.testing.expectEqual(at.len, buffer.selectionSet(other).items.items.len);
             for (buffer.selectionSet(other).items.items, "abcd") |theirs, mark| {
@@ -522,6 +593,7 @@ test "Buffer keeps a CRLF file's line endings through edits" {
     const id = try buffer.addSelectionSet(.{ .anchor = 2, .head = 3 });
     try buffer.edit(id, .insert("x\n"));
     const version = buffer.document.version;
+    const eof = try buffer.addAnchor(buffer.document.len());
     try std.testing.expect(buffer.document.dirty);
     try buffer.save(io);
     try std.testing.expect(!buffer.document.dirty);
@@ -529,6 +601,7 @@ test "Buffer keeps a CRLF file's line endings through edits" {
     // Saving added the missing final line break as one more edit, which the
     // selections and the tree followed; the cursor stays on 'b'.
     try expectText(&buffer.document, "a\nx\nb\n");
+    try std.testing.expectEqual(5, buffer.anchor(eof));
     try std.testing.expectEqual(version + 1, buffer.document.version);
     try std.testing.expectEqual(buffer.document.version, buffer.syntax.?.version);
     try expectSelections(buffer.selectionSet(id), &.{.{ .anchor = 4, .head = 5 }});

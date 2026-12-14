@@ -11,10 +11,12 @@ highlight spans. `Selections` hold a user's or agent's selections over a
 document and follow its edits; `width` measures the columns text takes on
 screen, which moving up and down keeps. Text transforms edit a document at
 every selection and report the changes. A `Buffer` owns a document, its
-syntax tree and its selection sets, passes every edit's changes to all of
+syntax tree, selection sets and anchors, passes every edit's changes to
 them, keeps an undo history, and opens and saves the document's file. A
 `View` turns keys into actions through a keymap, in a mode, at its own
-selection set in a buffer. `Registers` hold yanked text that views paste.
+selection set in a buffer. `layout` wraps text into visual rows, and a
+`Viewport` shows a window of those rows around a view's primary cursor.
+`Registers` hold yanked text that views paste.
 `Languages` choose a file's grammar by its extension, and an `Editor` owns
 the open files, one buffer each, their views, the registers and the
 languages, and sends keys to the focused view.
@@ -245,6 +247,27 @@ The implementation and tests live together in [src/layout.zig](src/layout.zig).
   and at most twice for the destination line. Neither operation allocates
   or keeps a document-wide index of wraps.
 
+## Current viewport behavior
+
+The implementation and tests live together in
+[src/viewport.zig](src/viewport.zig).
+
+- **Each viewport scrolls independently.** It registers a byte anchor
+  at the start of its [buffer](#current-buffer-behavior) and removes it
+  on `deinit`. The buffer must outlive the viewport. `visibleRows` starts
+  with the [visual row](#current-text-layout-behavior) containing the
+  anchor and stops at the viewport height or the end of the text.
+- **`revealCursor` scrolls just enough to show the primary block cursor**
+  of a view on the same buffer. It leaves `scrolloff` visual rows above
+  and below the cursor where possible, defaulting to 5 and capped at
+  `(height - 1) / 2` rounded down. Empty space below EOF counts toward
+  the bottom margin. Scrolling changes neither selections nor history.
+- **Resize by changing `width` and `height` before revealing the cursor.**
+  These are text columns and rows, excluding the gutter and status line.
+  Rewrapping keeps the same anchor byte unless revealing the cursor
+  requires scrolling. At zero width or height there are no visible rows
+  and revealing the cursor leaves the anchor alone.
+
 ## Current selection behavior
 
 The implementation and tests live together in
@@ -396,15 +419,20 @@ The implementation and tests live together in
 [src/buffer.zig](src/buffer.zig).
 
 - **A `Buffer` owns a document and everything that follows its edits.**
-  That is its `Syntax`, when it has a language, and one selection set per
-  view or agent, which holds only the set's id. Ids are never reused, and
-  an unknown id is a caller bug. The `Grammar` is shared by every buffer in
-  its language and must outlive them.
+  That is its `Syntax` when it has a language, one selection set per
+  view or agent, and independent anchors. Selection set ids and anchor
+  ids are never reused; an unknown id is a caller bug. The `Grammar` is
+  shared by every buffer in its language and must outlive them.
+- **Anchors track byte positions at code-point boundaries.** Edits before
+  an anchor shift it. Inserting exactly there leaves it before the new
+  text; removing text containing it moves it to the start of the change.
+  Undo and redo map anchors from their current positions rather than
+  restoring old scroll positions.
 - **Text changes only through `edit`, `undo` and `redo`.** `edit` takes a
   `TextTransform` and the id of the selection set it applies at, as one
-  undo step. After it, also when it failed partway, every other selection
-  set is mapped through its changes and the syntax tree updated, then its
-  result is returned. `select` applies a `SelectionTransform` to one set
+  undo step. Even on partial failure, every other selection set and all
+  anchors follow its changes and the syntax tree is updated before it
+  returns. `select` applies a `SelectionTransform` to one set
   alone, changing no text and recording no history; so does
   `addSelection`.
 - **A buffer with a language stays under 4 GiB.** `edit` fails with
@@ -413,7 +441,7 @@ The implementation and tests live together in
   the tree never falls behind the document. A buffer without a language
   has no such limit, and no highlights.
 - **One allocator.** A `Buffer` keeps the allocator it was given and uses
-  it for the document, the selection sets, the transaction and the history.
+  it for the document, selection sets, anchors, transaction and history.
 
 ## Current history behavior
 
