@@ -78,7 +78,14 @@ pub const Rope = struct {
     /// `length()`. Any edit invalidates the result.
     pub fn chunkAt(self: *const Self, offset: usize) []const u8 {
         std.debug.assert(offset <= self.length());
-        return self.root.chunkAt(offset);
+        return self.root.chunk(offset, .after);
+    }
+
+    /// Borrow the leaf prefix ending just before `offset`, in source order.
+    /// Empty only at zero. Any edit invalidates the result.
+    pub fn chunkBefore(self: *const Self, offset: usize) []const u8 {
+        std.debug.assert(offset <= self.length());
+        return self.root.chunk(offset, .before);
     }
 
     /// Convert a byte offset in `[0, length()]` to its point.
@@ -286,14 +293,14 @@ pub const Node = union(enum) {
         }
     }
 
-    fn chunkAt(self: *const Node, offset: usize) []const u8 {
+    fn chunk(self: *const Node, offset: usize, comptime side: enum { before, after }) []const u8 {
         var curr = self;
         var rem = offset;
         while (true) {
             switch (curr.*) {
-                .leaf => |*lf| return lf.slice()[rem..],
+                .leaf => |*lf| return if (side == .before) lf.slice()[0..rem] else lf.slice()[rem..],
                 .internal => |in| {
-                    if (rem < in.left_summary.bytes) {
+                    if (rem < in.left_summary.bytes or (side == .before and rem == in.left_summary.bytes)) {
                         curr = in.left;
                     } else {
                         rem -= in.left_summary.bytes;
@@ -701,6 +708,14 @@ test "Rope reads its text in place one leaf at a time" {
         offset += chunk.len;
     }
     try std.testing.expectEqual(@as(usize, 0), rope.chunkAt(text.len).len);
+    try std.testing.expectEqualSlices(u8, text[ChunkSize..][0..10], rope.chunkBefore(ChunkSize + 10));
+    while (offset > 0) {
+        const chunk = rope.chunkBefore(offset);
+        try std.testing.expect(chunk.len > 0);
+        try std.testing.expectEqualSlices(u8, text[offset - chunk.len .. offset], chunk);
+        offset -= chunk.len;
+    }
+    try std.testing.expectEqual(0, rope.chunkBefore(0).len);
 }
 
 test "Rope converts offsets and points like a linear scan" {

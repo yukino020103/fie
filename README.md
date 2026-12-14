@@ -110,8 +110,9 @@ The implementation and tests live together in [src/rope.zig](src/rope.zig).
   test covers a multi-chunk paste in the middle of the buffer. That path
   reserves join nodes before splitting the live tree.
 - **Leaves can be read in place.** `chunkAt` returns the bytes from an
-  offset to the end of its leaf without copying. Any edit invalidates the
-  result.
+  offset to the end of its leaf. `chunkBefore` returns the bytes from
+  the start of the preceding byte's leaf up to the offset, in source
+  order. Any edit invalidates both borrowed slices.
 
 The [build file](build.zig) wires up tests and a
 [node allocation benchmark](src/bench/node_alloc.zig). The benchmark compares
@@ -159,6 +160,16 @@ The implementation and tests live together in
   `\r\n` in pasted text to LF before editing. `Document` itself doesn't
   normalize edits: an edit can still join a `\r` to an LF.
 
+## Literal search
+
+[`search.Literal`](src/search.zig) owns a nonempty UTF-8 pattern and
+prepares KMP prefix tables for both directions. `find` returns the first
+forward or last backward match wholly inside a half-open byte range, or
+`null`. Matching is exact and case-sensitive, including across line and
+rope leaf boundaries. Searches borrow chunks without copying the document
+or allocating. Matching takes linear byte comparisons plus one rope lookup
+per visited chunk. Wrapping and interactive search are not part of the matcher.
+
 ## Current highlight ids
 
 The ids and tests live in [src/highlight.zig](src/highlight.zig).
@@ -189,6 +200,11 @@ background when constructing a theme in code.
   colors fall back to the text style, then to the frontend default.
   The [renderer](src/tui/renderer.zig) queries the visible byte range once
   per frame for a buffer with syntax, including partially visible tokens.
+- **Known performance issue:** even a cursor-only redraw repeats the
+  highlight query when the document and visible byte range haven't changed.
+  Keep the current behavior for now. If profiling shows a navigation cost
+  worth addressing, consider reusing the last exact range in `Syntax`,
+  invalidating it on edits. This would not speed up the first frame.
 - **Decorations layer over syntax.** The focused-line underline leaves
   token colors intact. A selection changes the background, preserving
   syntax colors where distinguishable. Block cursors take precedence.
