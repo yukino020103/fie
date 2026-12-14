@@ -91,10 +91,8 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     mod.addImport("tree-sitter", tree_sitter.module("tree_sitter"));
-    exe.root_module.addImport("tree-sitter", tree_sitter.module("tree_sitter"));
 
-    // The Zig grammar and its highlight query live in the library so its
-    // tests can parse Zig; executables reach the grammar through `mod`.
+    // The grammar and its query belong to the editor library.
     mod.addIncludePath(b.path("vendor/tree-sitter-zig/src"));
     mod.addCSourceFile(.{
         .file = b.path("vendor/tree-sitter-zig/src/parser.c"),

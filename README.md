@@ -21,6 +21,32 @@ selection set in a buffer. `layout` wraps text into visual rows, and a
 the open files, one buffer each, their views, the registers and the
 languages, and sends keys to the focused view.
 
+## Run fie
+
+With Zig 0.17.1, run `zig build run -- src/editor.zig` or `zig build`
+and then `./zig-out/bin/fie <file>`. Pass one UTF-8 file or `--help`.
+A missing file starts empty and is created on the first write.
+
+- Press `i` to insert, `Esc` for normal mode, `v` to select. Move with
+  `h`/`j`/`k`/`l` or the arrows. See [view behavior](#current-view-behavior)
+  for logical and visual movement. `u` undoes and `U` redoes.
+- In normal or select mode, `:` opens the command prompt. `Enter` runs
+  the command, Backspace removes a character and `Esc` cancels. `:w`
+  writes, `:q` quits unless there are unsaved changes, `:wq` writes
+  before quitting, and `:q!` discards changes. A failed write keeps the
+  editor open.
+- A bracketed terminal paste is literal text, not keystrokes. It inserts
+  at each cursor in insert mode, goes after each selection in normal mode,
+  and replaces selections in select mode. It leaves registers alone.
+  Pasting into the prompt doesn't run a command.
+- The [gutter](src/tui/renderer.zig) shows the primary cursor's absolute
+  line number and the distance in document lines to every other line,
+  including in insert mode. `↪` marks a wrapped continuation. The focused
+  line is underlined unless selecting or using multiple cursors.
+- The status line shows the mode, path, `[+]` for unsaved edits, selection
+  count, one-based document line and display column, and line endings.
+  Messages last until the next input.
+
 ## Design principles
 
 fie is a fully functional, independent terminal text editor. Its graphical
@@ -47,8 +73,8 @@ set.
 
 The executable uses the low-level [Vaxis](https://github.com/rockorager/libvaxis)
 library pinned in `build.zig.zon`. The `fie` library does not import Vaxis.
-The executable still runs the Tree-sitter demo; the backend is not yet
-connected to the editor.
+The [application](src/tui/app.zig) opens the file before taking over the
+terminal, dispatches events and reveals the cursor before drawing.
 
 - [Terminal](src/tui/terminal.zig) owns the raw terminal, alternate screen
   and input reader. The application thread takes events, draws into the
@@ -129,10 +155,9 @@ The implementation and tests live together in
   printable ASCII), and other (the remaining ASCII control characters).
 - **Line breaks are LF; `\r` is an ordinary character.** A file's line
   endings are converted when a `Buffer` opens and saves it (see
-  [Current file behavior](#current-file-behavior)). Pasted text and agent
-  output will have `\r\n` converted where they enter fie, not in
-  `Document`, because an edit can still join a `\r` to an LF; neither
-  exists yet.
+  [Current file behavior](#current-file-behavior)). The TUI converts
+  `\r\n` in pasted text to LF before editing. `Document` itself doesn't
+  normalize edits: an edit can still join a `\r` to an LF.
 
 ## Current highlight ids
 

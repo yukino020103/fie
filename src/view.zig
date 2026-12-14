@@ -287,7 +287,26 @@ pub const View = struct {
         self.mode = mode;
     }
 
-    fn clearPending(self: *View) void {
+    /// Paste external text literally, independently of registers and counts.
+    /// As with typing, insert-mode edits join the current undo step.
+    pub fn pasteText(self: *View, text: []const u8) !void {
+        self.clearPending();
+        if (text.len == 0) return;
+        const edit: TextTransform = switch (self.mode) {
+            .insert => .typeAtCursor(text),
+            .normal, .select => .{
+                .address = if (self.mode == .normal) .end else .selection,
+                .text = .{ .one = text },
+                .placement = .select_inserted,
+            },
+        };
+        try self.buffer.edit(self.selections, edit);
+        if (self.mode == .select) self.enterMode(.normal);
+    }
+
+    /// Cancel a partial binding when input focus leaves the document.
+    pub fn clearPending(self: *View) void {
+        self.awaiting_register = false;
         self.count = null;
         self.prefix = null;
         self.register = null;

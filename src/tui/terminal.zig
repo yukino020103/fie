@@ -3,6 +3,8 @@ const builtin = @import("builtin");
 const vaxis = @import("vaxis");
 const Key = @import("fie").key.Key;
 
+pub const Panic = vaxis.Panic;
+
 const Input = union(enum) {
     key_press: vaxis.Key, // native Windows reader
     translated: Event,

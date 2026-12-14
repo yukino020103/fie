@@ -61,21 +61,57 @@ pub fn position(doc: *const Document, line: Range, offset: ByteOffset, options: 
 /// if this is the final row.
 pub fn offsetAtColumn(doc: *const Document, row: VisualRow, column: usize, options: Options) ByteOffset {
     if (row.last and column >= row.width) return row.range.end;
-    var chars: Characters = .{ .doc = doc, .at = row.range.start };
-    var col = row.indent;
+    var chars = displayChars(doc, row, options);
     var last = row.range.end;
-    while (chars.at < row.range.end) {
-        const ch = chars.peek();
-        const after = columns.after(col, options.displayChar(ch.codepoint), options.tab_width);
-        if (after > col) {
-            if (column < after) return chars.at;
-            last = chars.at;
-        }
-        col = after;
-        chars.advance(ch);
+    while (chars.next()) |ch| {
+        if (ch.width == 0) continue;
+        if (column < ch.column + ch.width) return ch.offset;
+        last = ch.offset;
     }
     return last;
 }
+
+pub const DisplayChar = struct {
+    offset: ByteOffset,
+    codepoint: u21,
+    column: usize,
+    width: usize,
+    /// Borrowed UTF-8 when contiguous; empty for a split or replaced scalar.
+    bytes: []const u8,
+};
+
+/// Visit the source characters of a visual row at their display columns.
+/// The line break or EOF is at `row.width` on the last row only.
+pub fn displayChars(doc: *const Document, row: VisualRow, options: Options) DisplayChars {
+    return .{
+        .chars = .{ .doc = doc, .at = row.range.start },
+        .end = row.range.end,
+        .column = row.indent,
+        .options = options,
+    };
+}
+
+pub const DisplayChars = struct {
+    chars: Characters,
+    end: ByteOffset,
+    column: usize,
+    options: Options,
+
+    pub fn next(self: *DisplayChars) ?DisplayChar {
+        if (self.chars.at == self.end) return null;
+        const offset = self.chars.at;
+        const ch = self.chars.peek();
+        const cp = self.options.displayChar(ch.codepoint);
+        const bytes = if (cp == ch.codepoint and ch.len <= self.chars.chunk.len)
+            self.chars.chunk[0..ch.len]
+        else
+            "";
+        const col = self.column;
+        self.column = columns.after(col, cp, self.options.tab_width);
+        self.chars.advance(ch);
+        return .{ .offset = offset, .codepoint = cp, .column = col, .width = self.column - col, .bytes = bytes };
+    }
+};
 
 /// Peek before advancing so a character that doesn't fit starts the next row.
 const Characters = struct {
