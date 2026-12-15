@@ -25,6 +25,7 @@ pub const command = @import("command.zig");
 const std = @import("std");
 
 test {
+    _ = @import("task.zig");
     _ = rope;
     _ = document;
     _ = search;

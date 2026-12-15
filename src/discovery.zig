@@ -1,5 +1,6 @@
 const std = @import("std");
 const walker = @import("zlob").walk;
+const Task = @import("task.zig").Task;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
@@ -68,7 +69,7 @@ pub const Walk = struct {
     io: Io,
     root: []const u8,
     notify: ?Notify,
-    thread: ?std.Thread = null,
+    task: Task = .{},
     stopping: std.atomic.Value(bool) = .init(false),
     queue: Io.Queue(*Batch),
     buffer: [16]*Batch = undefined,
@@ -120,7 +121,7 @@ pub const Walk = struct {
         };
         errdefer gpa.free(self.root);
         self.queue = .init(&self.buffer);
-        self.thread = try std.Thread.spawn(.{}, run, .{self});
+        try self.task.start(self.io, run, .{self});
     }
 
     /// Never waits for more files. Transfer ownership of one batch, report
@@ -137,11 +138,10 @@ pub const Walk = struct {
     /// Stop the walk and wait for all callbacks. Closing the queue first
     /// releases producers even when the consumer stopped taking batches.
     pub fn cancel(self: *Walk) void {
-        const thread = self.thread orelse return;
+        if (!self.task.isActive()) return;
         self.stopping.store(true, .release);
         self.queue.close(self.io);
-        thread.join();
-        self.thread = null;
+        self.task.join(self.io);
         while (self.queue.getOneUncancelable(self.io) catch null) |batch| batch.deinit();
     }
 

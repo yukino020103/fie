@@ -303,10 +303,12 @@ per visited chunk.
 ## Workspace file discovery
 
 [`discovery.Walk`](src/discovery.zig) streams owned batches of paths
-relative to the walk root on a worker thread. Call `take()` from the UI
-thread; it returns a batch, `pending`, or `done`. Release each batch with
-`deinit()`. `cancel()` wakes the bounded result queue, stops discovery and
-joins the worker; it also releases unclaimed batches.
+relative to the walk root on a worker thread started through a
+[`Task`](src/task.zig) handle. Call `take()` from the UI thread; it returns a
+batch, `pending`, or `done`. Release each batch with `deinit()`.
+`cancel()` signals discovery to stop, closes the bounded result queue,
+then joins the worker; it also releases unclaimed batches. Closing the
+queue first wakes a producer that is blocked on a full queue.
 
 `workspaceRoot` returns the nearest ancestor containing `.git` (including
 a linked-worktree `.git` file) or `.jj`. Outside a repository it returns
@@ -318,6 +320,18 @@ followed; symlinks to regular files are listed under their own path.
 The worker calls the optional `Notify.wake` from its walk thread. Use it
 to wake an event loop; drain results on the UI thread. Allocator, `Io`, and
 notification context must be thread-safe and outlive the walk.
+
+[`task.Task`](src/task.zig) is a small Zig concurrency wrapper around a
+`std.Io` task. Its handle starts void-returning work with `start`,
+reports completion without blocking through `isDone`, waits with `join`,
+and requests cancellation before waiting with `cancelAndJoin`.
+Cancellation is cooperative: `cancelAndJoin` requests cancellation and
+waits, but does not itself wake a task blocked in code that never
+observes cancellation. For that reason discovery keeps its own stop
+flag and queue close before calling `join`, rather than relying on
+`cancelAndJoin` to unblock its worker. The concurrency and task
+execution details live in this module to keep compiler-upgrade
+migration contained.
 
 Discovery uses [zlob](https://github.com/dmtrKovalenko/zlob), pinned in
 `build.zig.zon` to `dc8b987`. It is a deliberate dependency for fast first
