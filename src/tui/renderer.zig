@@ -37,6 +37,29 @@ pub const Overlay = struct {
 
 pub const LineNumbers = enum { none, absolute, relative, hybrid };
 
+/// The document and decorations to draw, independent of screen placement.
+/// The cursor also supplies the position shown in the full-screen status.
+pub const Display = struct {
+    view: *const View,
+    selections: *const fie.selection.Selections,
+    pattern: ?*const fie.search.Literal,
+    cursor: usize,
+    line: usize,
+
+    pub fn init(view: *const View, overlay: Overlay) Display {
+        const doc = &view.buffer.document;
+        const set = overlay.selections(view);
+        const cursor = set.items.items[set.primary].cursor(doc);
+        return .{
+            .view = view,
+            .selections = set,
+            .pattern = overlay.pattern(view),
+            .cursor = cursor,
+            .line = (doc.offsetToPoint(cursor) catch unreachable).row,
+        };
+    }
+};
+
 pub const Renderer = struct {
     numbers: LineNumbers = .hybrid,
     styles: Theme,
@@ -66,9 +89,14 @@ pub const Renderer = struct {
         height: usize,
         gutter: bool,
 
+        fn gutterWidth(self: Area, buffer: *const fie.buffer.Buffer) usize {
+            if (!self.gutter) return 0;
+            const columns = @max(3, std.fmt.count("{d}", .{buffer.document.lineCount()})) + 1;
+            return if (self.width > columns) columns else 0;
+        }
+
         pub fn fit(self: Area, viewport: *Viewport) void {
-            const columns = if (self.gutter) @max(3, std.fmt.count("{d}", .{viewport.buffer.document.lineCount()})) + 1 else 0;
-            viewport.width = if (self.width > columns) self.width - columns else self.width;
+            viewport.width = self.width - self.gutterWidth(viewport.buffer);
             viewport.height = self.height;
         }
     };
@@ -85,23 +113,43 @@ pub const Renderer = struct {
 
     /// Keep frame storage and document bytes alive while reusing these
     /// cells for bottom-row-only updates.
-    pub fn draw(self: *Renderer, frame: Allocator, screen: *vaxis.Screen, view: *const View, viewport: *const Viewport, path: []const u8, message: ?Message, overlay: Overlay) !void {
+    pub fn draw(self: *Renderer, frame: Allocator, root: vaxis.Window, view: *const View, viewport: *const Viewport, path: []const u8, message: ?Message, overlay: Overlay) !void {
+        const screen = root.screen;
         if (screen.height == 0 or screen.width == 0) return;
+        const display = Display.init(view, overlay);
+        const body = root.child(.{ .height = @intCast(viewport.height) });
+        // Input and cursor reveal already fitted the main viewport.
+        try self.paint(frame, body, display, viewport.buffer.anchor(viewport.anchor), body.width - viewport.width);
+        if (screen.height >= 2) {
+            const status = screenRow(screen, viewport.height);
+            try drawStatus(frame, status, view, path, display.cursor, display.line, display.selections.items.items.len, &self.styles);
+        }
+        self.drawBottom(screen, message, overlay.prompt);
+    }
+
+    /// Paint only this window, including its gutter and blank rows. Wrap at
+    /// the visible width without resizing or scrolling the source viewport.
+    /// `anchor` identifies the first visual row, as in layout.Rows.
+    pub fn drawDocument(self: *Renderer, frame: Allocator, window: vaxis.Window, display: Display, anchor: usize) !void {
+        const region = clipped(window) orelse return;
+        const bounds: Area = .{ .width = region.width, .height = region.height, .gutter = self.numbers != .none };
+        try self.paint(frame, region, display, anchor, bounds.gutterWidth(display.view.buffer));
+    }
+
+    fn paint(self: *Renderer, frame: Allocator, region: vaxis.Window, display: Display, anchor: usize, gutter: usize) !void {
+        const view = display.view;
+        const set = display.selections;
+        const line = display.line;
         const styles = &self.styles;
-        @memset(screen.buf, .{ .style = styles.role(.text) });
         const doc = &view.buffer.document;
-        const set = overlay.selections(view);
-        const cursor = set.items.items[set.primary].cursor(doc);
-        const line = (doc.offsetToPoint(cursor) catch unreachable).row;
         const underline = view.mode != .select and set.items.items.len == 1;
-        const gutter = screen.width - viewport.width;
-        const options: fie.layout.Options = .{ .width = viewport.width, .tab_width = view.buffer.tab_width };
+        const options: fie.layout.Options = .{ .width = region.width - gutter, .tab_width = view.buffer.tab_width };
         // Keep just the visible geometry so one clipped query serves every
         // wrapped row, even when the first row starts inside a capture.
-        const storage = try frame.alloc(fie.layout.DocumentRow, viewport.height);
-        var iterator = viewport.visibleRows();
+        const storage = try frame.alloc(fie.layout.DocumentRow, region.height);
+        var iterator = fie.layout.Rows.init(doc, anchor, options);
         var count: usize = 0;
-        while (iterator.next()) |row| : (count += 1) storage[count] = row;
+        while (count < storage.len) : (count += 1) storage[count] = iterator.next() orelse break;
         const rows = storage[0..count];
         self.spans.clearRetainingCapacity();
         if (rows.len > 0 and view.buffer.syntax != null) {
@@ -113,7 +161,7 @@ pub const Renderer = struct {
         var syntax: SyntaxScan = .{ .styles = styles, .spans = self.spans.items };
         var selections: SelectionScan = .{ .doc = doc, .set = set };
         if (rows.len != 0) {
-            if (overlay.pattern(view)) |literal| {
+            if (display.pattern) |literal| {
                 // An occurrence can start before the first visible byte or
                 // end beyond the last. Include a visible LF on a final row.
                 const last = rows[rows.len - 1].visual;
@@ -125,8 +173,11 @@ pub const Renderer = struct {
                 }, .forward) catch unreachable;
             }
         }
-        for (rows, 0..) |row, y| {
-            const cells = screenRow(screen, y);
+        for (0..region.height) |y| {
+            const cells = windowRow(region, y);
+            @memset(cells, .{ .style = styles.role(.text) });
+            if (y >= rows.len) continue;
+            const row = rows[y];
             const focused = row.line == line;
             if (gutter > 0) {
                 const distance = @max(row.line, line) - @min(row.line, line);
@@ -143,11 +194,6 @@ pub const Renderer = struct {
             }
             try drawRow(frame, cells[gutter..], &selections, &syntax, row.visual, options, focused and underline);
         }
-
-        if (screen.height >= 2) {
-            try drawStatus(frame, screenRow(screen, viewport.height), view, path, cursor, line, set.items.items.len, styles);
-        }
-        self.drawBottom(screen, message, overlay.prompt);
     }
 
     pub fn drawBottom(self: *const Renderer, screen: *vaxis.Screen, message: ?Message, prompt: ?*const Prompt) void {
@@ -178,6 +224,23 @@ pub const Renderer = struct {
         };
     }
 };
+
+// Vaxis clamps the right and bottom when creating a child, but represents
+// clipped left/top edges with negative parent offsets. Intersect them before
+// taking row slices, including for nested windows inside a clipped parent.
+fn clipped(window: vaxis.Window) ?vaxis.Window {
+    const left = -@as(i32, window.parent_x_off);
+    const top = -@as(i32, window.parent_y_off);
+    if (left >= window.width or top >= window.height) return null;
+    if (left == 0 and top == 0) return window;
+    return window.child(.{ .x_off = @intCast(left), .y_off = @intCast(top) });
+}
+
+fn windowRow(window: vaxis.Window, row: usize) []Cell {
+    const x: usize = @intCast(window.x_off);
+    const y: usize = @intCast(window.y_off);
+    return screenRow(window.screen, y + row)[x..][0..window.width];
+}
 
 fn screenRow(screen: *vaxis.Screen, row: usize) []Cell {
     return screen.buf[row * screen.width ..][0..screen.width];
@@ -409,6 +472,121 @@ fn promptWidth(text: []const u8, start: usize) usize {
     return fie.width.codePointWidth(cp);
 }
 
+fn testWindow(screen: *vaxis.Screen) vaxis.Window {
+    return .{
+        .x_off = 0,
+        .y_off = 0,
+        .parent_x_off = 0,
+        .parent_y_off = 0,
+        .width = screen.width,
+        .height = screen.height,
+        .screen = screen,
+    };
+}
+
+test "a nested document region matches full-screen text at the same width without touching its surroundings" {
+    const gpa = std.testing.allocator;
+    var languages = fie.language.Languages.init(gpa);
+    defer languages.deinit();
+    var buf = try fie.buffer.Buffer.init(gpa, "const s = \"日abc\";\n// hi\n", try languages.grammarFor("a.zig"));
+    defer buf.deinit();
+    var regs = fie.register.Registers.init(gpa);
+    defer regs.deinit();
+    var state: fie.search.Search = .{ .gpa = gpa };
+    defer state.deinit();
+    var view = try View.init(&buf, .{ .anchor = 10, .head = 14 }, &fie.keymap.default, &regs, &state);
+    defer view.deinit();
+    try state.remember(&buf.document, .{ .start = 14, .end = 17 }, .forward);
+    view.show_matches = true;
+    var vp = try Viewport.init(&buf, 0, 0);
+    defer vp.deinit();
+    var frame = std.heap.ArenaAllocator.init(gpa);
+    defer frame.deinit();
+    var renderer = Renderer.init(&fie.theme.night, .rgb);
+    defer renderer.deinit(gpa);
+
+    var full = try vaxis.Screen.init(gpa, .{ .cols = 16, .rows = 8, .x_pixel = 0, .y_pixel = 0 });
+    defer full.deinit(gpa);
+    renderer.area(&full).fit(&vp);
+    try renderer.draw(frame.allocator(), testWindow(&full), &view, &vp, "a.zig", null, .{});
+
+    var screen = try vaxis.Screen.init(gpa, .{ .cols = 29, .rows = 12, .x_pixel = 0, .y_pixel = 0 });
+    defer screen.deinit(gpa);
+    @memset(screen.buf, .{ .char = .{ .grapheme = "#", .width = 1 }, .style = .{ .reverse = true } });
+    const outer = testWindow(&screen).child(.{ .x_off = 3, .y_off = 2, .width = 21, .height = 7 });
+    // Right and bottom clamp at the parent edge, not the screen edge.
+    const inner = outer.child(.{ .x_off = 5, .y_off = 1, .width = 30, .height = 12 });
+    try renderer.drawDocument(frame.allocator(), inner, .init(&view, .{}), 0);
+    for (0..screen.height) |y| {
+        for (screenRow(&screen, y), 0..) |cell, x| {
+            if (x < 8 or x >= 24 or y < 3 or y >= 9) {
+                try std.testing.expectEqualStrings("#", cell.char.grapheme);
+                try std.testing.expect(cell.style.reverse);
+                continue;
+            }
+            const expected = screenRow(&full, y - 3)[x - 8];
+            try std.testing.expectEqualStrings(expected.char.grapheme, cell.char.grapheme);
+            try std.testing.expectEqual(expected.char.width, cell.char.width);
+            try std.testing.expectEqual(expected.style, cell.style);
+        }
+    }
+    // The wide character doesn't fit after the opening quote, so the
+    // second row starts with an indented two-column cursor and a search hit.
+    const second = screenRow(&screen, 4)[8..24];
+    try std.testing.expectEqualStrings("↪", second[2].char.grapheme);
+    try std.testing.expectEqualStrings("日", second[8].char.grapheme);
+    try std.testing.expectEqual(2, second[8].char.width);
+    try std.testing.expectEqual(renderer.styles.role(.cursor).bg, second[8].style.bg);
+    try std.testing.expectEqual(renderer.styles.role(.search_match).bg, second[10].style.bg);
+    try std.testing.expectEqualStrings(" ", screenRow(&screen, 8)[8].char.grapheme);
+}
+
+test "clipped regions reflow at their visible width, keep independent anchors and skip empty windows" {
+    const gpa = std.testing.allocator;
+    var buf = try fie.buffer.Buffer.init(gpa, "abc日XYZ\nlast", null);
+    defer buf.deinit();
+    var regs = fie.register.Registers.init(gpa);
+    defer regs.deinit();
+    var state: fie.search.Search = .{ .gpa = gpa };
+    defer state.deinit();
+    var view = try View.init(&buf, .point(0), &fie.keymap.default, &regs, &state);
+    defer view.deinit();
+    var frame = std.heap.ArenaAllocator.init(gpa);
+    defer frame.deinit();
+    var renderer = Renderer.init(&fie.theme.night, .rgb);
+    defer renderer.deinit(gpa);
+    var screen = try vaxis.Screen.init(gpa, .{ .cols = 12, .rows = 6, .x_pixel = 0, .y_pixel = 0 });
+    defer screen.deinit(gpa);
+    @memset(screen.buf, .{ .char = .{ .grapheme = "#", .width = 1 } });
+    const parent = testWindow(&screen).child(.{ .x_off = 2, .y_off = 2, .width = 8, .height = 3 });
+    const display = Display.init(&view, .{});
+    const left = parent.child(.{ .x_off = -2, .y_off = -1, .width = 6, .height = 3 });
+    try renderer.drawDocument(frame.allocator(), left, display, 0);
+    const right = parent.child(.{ .x_off = 4, .width = 4, .height = 2 });
+    try renderer.drawDocument(frame.allocator(), right, display, 10);
+    for ([_]vaxis.Window{
+        parent.child(.{ .width = 0 }),
+        parent.child(.{ .height = 0 }),
+        parent.child(.{ .x_off = -5, .width = 4 }),
+        parent.child(.{ .y_off = 4 }),
+    }) |empty| try renderer.drawDocument(frame.allocator(), empty, display, 0);
+
+    // Both four-column windows hide the gutter. The first wraps before
+    // 日, while the other starts at the line containing byte 10.
+    const first = screenRow(&screen, 2);
+    try std.testing.expectEqualStrings("a", first[2].char.grapheme);
+    try std.testing.expectEqualStrings(" ", first[5].char.grapheme);
+    try std.testing.expectEqualStrings("日", screenRow(&screen, 3)[4].char.grapheme);
+    try std.testing.expectEqualStrings("l", first[6].char.grapheme);
+    try std.testing.expectEqualStrings("t", first[9].char.grapheme);
+    for (0..screen.height) |y| {
+        for (screenRow(&screen, y), 0..) |cell, x| {
+            if (x < 2 or x >= 10 or y < 2 or y >= 4)
+                try std.testing.expectEqualStrings("#", cell.char.grapheme);
+        }
+    }
+}
+
 test "Zig syntax survives selection, soft wrap, clipping, edits and history" {
     const gpa = std.testing.allocator;
     var languages = fie.language.Languages.init(gpa);
@@ -430,7 +608,7 @@ test "Zig syntax survives selection, soft wrap, clipping, edits and history" {
     var renderer = Renderer.init(&fie.theme.night, .rgb);
     defer renderer.deinit(gpa);
     renderer.area(&screen).fit(&vp);
-    try renderer.draw(frame.allocator(), &screen, &view, &vp, "a.zig", null, .{});
+    try renderer.draw(frame.allocator(), testWindow(&screen), &view, &vp, "a.zig", null, .{});
     const first = screenRow(&screen, 0)[4..];
     const second = screenRow(&screen, 1)[4..];
     const keyword = [3]u8{ 0xbb, 0x9a, 0xf7 };
@@ -463,7 +641,7 @@ test "Zig syntax survives selection, soft wrap, clipping, edits and history" {
     try std.testing.expectEqualStrings(" ", bottom[0].char.grapheme);
 
     buf.setAnchor(vp.anchor, 14);
-    try renderer.draw(frame.allocator(), &screen, &view, &vp, "a.zig", null, .{});
+    try renderer.draw(frame.allocator(), testWindow(&screen), &view, &vp, "a.zig", null, .{});
     try std.testing.expectEqualStrings("b", first[4].char.grapheme);
     try std.testing.expectEqual(green, first[4].style.fg.rgb);
     try std.testing.expect(screenRow(&screen, 2)[4].style.italic);
@@ -471,14 +649,14 @@ test "Zig syntax survives selection, soft wrap, clipping, edits and history" {
     buf.setAnchor(vp.anchor, 0);
     const agent = try buf.addSelectionSet(.point(0));
     try buf.edit(agent, .insert("//"));
-    try renderer.draw(frame.allocator(), &screen, &view, &vp, "a.zig", null, .{});
+    try renderer.draw(frame.allocator(), testWindow(&screen), &view, &vp, "a.zig", null, .{});
     try std.testing.expect(first[2].style.italic);
     try buf.undo();
-    try renderer.draw(frame.allocator(), &screen, &view, &vp, "a.zig", null, .{});
+    try renderer.draw(frame.allocator(), testWindow(&screen), &view, &vp, "a.zig", null, .{});
     try std.testing.expectEqual(keyword, first[0].style.fg.rgb);
     try std.testing.expect(!first[0].style.italic);
     try buf.redo();
-    try renderer.draw(frame.allocator(), &screen, &view, &vp, "a.zig", null, .{});
+    try renderer.draw(frame.allocator(), testWindow(&screen), &view, &vp, "a.zig", null, .{});
     try std.testing.expect(first[2].style.italic);
 }
 
@@ -503,7 +681,7 @@ test "plain text, empty space, gutter and status share the chosen background" {
         var renderer = Renderer.init(&source, .rgb);
         defer renderer.deinit(gpa);
         renderer.area(&screen).fit(&vp);
-        try renderer.draw(frame.allocator(), &screen, &view, &vp, "notes", null, .{});
+        try renderer.draw(frame.allocator(), testWindow(&screen), &view, &vp, "notes", null, .{});
         const expected: vaxis.Color = if (solid) .{ .rgb = .{ 0x1a, 0x1b, 0x26 } } else .default;
         for (screen.buf, 0..) |cell, i| {
             if (i != 4) try std.testing.expectEqual(expected, cell.style.bg);
@@ -536,7 +714,7 @@ test "search paints overlapping matches crossing both viewport edges without cov
     renderer.area(&screen).fit(&vp);
     buf.setAnchor(vp.anchor, 8);
     try view.handle(.char('*'), .{});
-    try renderer.draw(frame.allocator(), &screen, &view, &vp, "a", null, .{});
+    try renderer.draw(frame.allocator(), testWindow(&screen), &view, &vp, "a", null, .{});
     const row = screenRow(&screen, 0)[8..];
     try std.testing.expectEqual(renderer.styles.role(.selection).bg, row[0].style.bg);
     try std.testing.expectEqual(renderer.styles.role(.cursor).bg, row[2].style.bg);
@@ -546,12 +724,12 @@ test "search paints overlapping matches crossing both viewport edges without cov
     // A longer pattern starts outside the screen and includes the first
     // two visible characters, with no complete occurrence on screen.
     try state.remember(&buf.document, .{ .start = 5, .end = 10 }, .forward);
-    try renderer.draw(frame.allocator(), &screen, &view, &vp, "a", null, .{});
+    try renderer.draw(frame.allocator(), testWindow(&screen), &view, &vp, "a", null, .{});
     try std.testing.expectEqual(renderer.styles.role(.search_match).bg, row[0].style.bg);
     try std.testing.expectEqual(renderer.styles.role(.search_match).bg, row[1].style.bg);
     try std.testing.expect(row[2].style.bg == .default);
     try view.handle(.{ .code = .escape }, .{});
-    try renderer.draw(frame.allocator(), &screen, &view, &vp, "a", null, .{});
+    try renderer.draw(frame.allocator(), testWindow(&screen), &view, &vp, "a", null, .{});
     try std.testing.expect(row[0].style.bg == .default);
     try view.handle(.char('n'), .{});
     try std.testing.expect(view.show_matches);
@@ -577,7 +755,7 @@ test "hybrid gutter counts document lines in insert mode, even on a continuation
     var renderer = Renderer.init(&fie.theme.night, .rgb);
     defer renderer.deinit(gpa);
     renderer.area(&screen).fit(&vp);
-    try renderer.draw(frame.allocator(), &screen, &view, &vp, "a", null, .{});
+    try renderer.draw(frame.allocator(), testWindow(&screen), &view, &vp, "a", null, .{});
     for ([_][]const u8{ "2", "1", "3", "↪", "1" }, 0..) |number, row| {
         try std.testing.expectEqualStrings(number, screenRow(&screen, row)[2].char.grapheme);
     }
@@ -589,15 +767,15 @@ test "hybrid gutter counts document lines in insert mode, even on a continuation
 
     renderer.numbers = .absolute;
     renderer.styles.ui.getPtr(.focused_line).ul_style = .off;
-    try renderer.draw(frame.allocator(), &screen, &view, &vp, "a", null, .{});
+    try renderer.draw(frame.allocator(), testWindow(&screen), &view, &vp, "a", null, .{});
     try std.testing.expectEqualStrings("4", screenRow(&screen, 4)[2].char.grapheme);
     try std.testing.expect(screenRow(&screen, 2)[4].style.ul_style == .off);
     renderer.numbers = .relative;
-    try renderer.draw(frame.allocator(), &screen, &view, &vp, "a", null, .{});
+    try renderer.draw(frame.allocator(), testWindow(&screen), &view, &vp, "a", null, .{});
     try std.testing.expectEqualStrings("0", screenRow(&screen, 2)[2].char.grapheme);
     renderer.numbers = .none;
     renderer.area(&screen).fit(&vp);
-    try renderer.draw(frame.allocator(), &screen, &view, &vp, "a", null, .{});
+    try renderer.draw(frame.allocator(), testWindow(&screen), &view, &vp, "a", null, .{});
     try std.testing.expectEqualStrings("o", screenRow(&screen, 0)[0].char.grapheme);
 }
 
@@ -621,7 +799,7 @@ test "wide and tab cursors, marks, selection styling and control bytes" {
     var renderer = Renderer.init(&fie.theme.night, .rgb);
     defer renderer.deinit(gpa);
     renderer.area(&screen).fit(&vp);
-    try renderer.draw(frame.allocator(), &screen, &view, &vp, "\x1b[2J", null, .{});
+    try renderer.draw(frame.allocator(), testWindow(&screen), &view, &vp, "\x1b[2J", null, .{});
     const cells = screenRow(&screen, 0)[4..];
     for (cells[0..4]) |cell| try std.testing.expect(cell.style.bg != .default);
     try std.testing.expectEqual(renderer.styles.role(.cursor).bg, cells[4].style.bg);
@@ -632,7 +810,7 @@ test "wide and tab cursors, marks, selection styling and control bytes" {
     try std.testing.expectEqualStrings("?", screenRow(&screen, 2)[7].char.grapheme);
     try view.handle(.char('v'), .{});
     try view.handle(.char('l'), .{});
-    try renderer.draw(frame.allocator(), &screen, &view, &vp, "file", null, .{});
+    try renderer.draw(frame.allocator(), testWindow(&screen), &view, &vp, "file", null, .{});
     try std.testing.expect(cells[4].style.bg != .default);
     try std.testing.expectEqual(renderer.styles.role(.cursor).bg, cells[6].style.bg);
     try std.testing.expect(cells[6].style.ul_style == .off);
@@ -659,13 +837,13 @@ test "small screens prioritize a text row and the active prompt over status" {
         defer screen.deinit(gpa);
         renderer.area(&screen).fit(&vp);
         vp.revealCursor(&view);
-        try renderer.draw(frame.allocator(), &screen, &view, &vp, "file", null, .{});
+        try renderer.draw(frame.allocator(), testWindow(&screen), &view, &vp, "file", null, .{});
         try std.testing.expectEqual(size, vp.width);
         if (size >= 3) try std.testing.expectEqual(renderer.styles.role(.cursor).bg, screenRow(&screen, 0)[2].style.bg);
         var prompt: Prompt = .{ .prefix = ':' };
         defer prompt.deinit(gpa);
         try prompt.insert(gpa, "long日q");
-        try renderer.draw(frame.allocator(), &screen, &view, &vp, "file", null, .{ .prompt = &prompt });
+        try renderer.draw(frame.allocator(), testWindow(&screen), &view, &vp, "file", null, .{ .prompt = &prompt });
         if (size > 0) try std.testing.expectEqualStrings(":", screenRow(&screen, size - 1)[0].char.grapheme);
         if (size >= 2) {
             const bottom = screenRow(&screen, size - 1);

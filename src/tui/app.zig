@@ -27,7 +27,8 @@ pub fn run(process: std.process.Init, editor: *fie.editor.Editor) !void {
     defer renderer.deinit(process.gpa);
     while (true) {
         const event = try term.nextEvent();
-        const screen = term.window().screen;
+        const window = term.window();
+        const screen = window.screen;
         app.area = renderer.area(screen);
         const quit = app.dispatch(event) catch |err| failed: {
             if (app.message == null) app.message = .{ .err = switch (err) {
@@ -63,7 +64,7 @@ pub fn run(process: std.process.Init, editor: *fie.editor.Editor) !void {
             app.area.fit(viewport);
             app.reveal();
             const name = try Renderer.bufferName(frame.allocator(), editor, id);
-            try renderer.draw(frame.allocator(), screen, editor.view(id), viewport, name, app.message, overlay);
+            try renderer.draw(frame.allocator(), window, editor.view(id), viewport, name, app.message, overlay);
         }
         try term.present();
     }

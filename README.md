@@ -152,6 +152,10 @@ terminal, dispatches events and reveals the cursor before drawing.
 - [Terminal](src/tui/terminal.zig) owns the raw terminal, alternate screen
   and input reader. The application thread takes events, draws into the
   current cell grid and presents the frame. A resize replaces that grid.
+- The [renderer](src/tui/renderer.zig) draws a document into a Vaxis
+  window, wrapping at its visible width after the gutter. Drawing a
+  smaller region leaves neighboring cells and the view's scroll anchor
+  alone. The full-screen layout reserves status and prompt rows separately.
 - Key presses become [fie keys](src/key.zig). Text containing several
   Unicode scalars and bracketed pastes arrive separately from key bindings.
   The application consumes borrowed text before asking for the next event.
