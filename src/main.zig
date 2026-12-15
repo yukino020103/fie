@@ -10,6 +10,7 @@ const usage =
     \\       fie --help
     \\
     \\Open UTF-8 files in order, or start an unnamed scratch buffer.
+    \\Space b or :ls opens the buffer picker. Type to filter, Enter to switch.
     \\:e <path> opens, :new creates a scratch buffer. :bn, :bp, :b <id>
     \\and :b# switch buffers. :bc [id|#] closes one; :bc! discards its edits.
     \\i inserts, Esc returns to normal. :w writes, :w <path> names a scratch

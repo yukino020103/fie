@@ -10,6 +10,7 @@ const theme = @import("theme.zig");
 const Theme = theme.Theme;
 const input = @import("prompt.zig");
 const Prompt = input.Prompt;
+const Picker = @import("picker.zig").Picker;
 
 pub const Message = union(enum) { info: []const u8, err: []const u8 };
 
@@ -193,6 +194,105 @@ pub const Renderer = struct {
                 label(cells[gutter - 1 - len ..][0..len], mark, styles.role(role));
             }
             try drawRow(frame, cells[gutter..], &selections, &syntax, row.visual, options, focused and underline);
+        }
+    }
+
+    /// Overlay the active document without refitting its viewport. The
+    /// preview has its own width and starts near the candidate's cursor.
+    pub fn drawPicker(self: *Renderer, frame: Allocator, root: vaxis.Window, editor: *fie.editor.Editor, picker: *Picker, prompt: *const Prompt) !void {
+        if (root.width == 0 or root.height == 0) return;
+        const styles = &self.styles;
+        const edge = styles.role(.mode_normal);
+        const text = styles.role(.text);
+        const framed = root.width >= 24 and root.height >= 7;
+        const x: u16 = if (framed) root.width / 16 else 0;
+        // Center above the status and prompt. Keep the full screen for
+        // the list when a very short terminal can't spare those two rows.
+        const available = if (root.height >= 6) root.height - 2 else root.height;
+        const y: u16 = if (framed) available / 14 else 0;
+        const outer = root.child(.{ .x_off = x, .y_off = y, .width = root.width - 2 * x, .height = available - 2 * y });
+        for (0..outer.height) |i| {
+            const row = screenRow(root.screen, i + y);
+            // A wide glyph straddling the left edge would hide the border.
+            if (x > 0 and row[x - 1].char.width == 2) row[x - 1] = .{ .style = text };
+            @memset(row[x..][0..outer.width], .{ .style = text });
+        }
+        const panel = if (framed) outer.child(.{ .border = .{ .where = .all, .style = edge } }) else outer;
+        const header = windowRow(panel, 0);
+        var query = header;
+        if (header.len >= 20) {
+            label(header, " Buffers", edge);
+            query = header[9..];
+            const count = try std.fmt.allocPrint(frame, "{d}/{d}", .{ picker.count, picker.items.len });
+            if (query.len >= count.len + 7) {
+                const right = query.len - count.len - 1;
+                label(query[right..], count, styles.role(.status_line));
+                query = query[0 .. right - 1];
+            }
+        }
+        drawPrompt(query, prompt, styles);
+        if (panel.height == 1) {
+            _ = picker.visible(0);
+            return;
+        }
+        const footer = panel.height >= 8 and panel.width >= 32;
+        const height = panel.height - 1 - @as(u16, @intFromBool(footer));
+        if (footer) {
+            const help = windowRow(panel, panel.height - 1);
+            label(help, if (panel.width >= 62)
+                " Enter open   Esc cancel   Ctrl-n/p move   Ctrl-d/u half page"
+            else
+                " Enter open   Esc cancel", styles.role(.status_line));
+        }
+
+        const preview = panel.width >= 64 and height >= 3;
+        const list_width = if (preview) @max(28, panel.width / 5 * 2) else panel.width;
+        const list = panel.child(.{ .y_off = 1, .width = list_width, .height = height });
+        const visible = picker.visible(height);
+        if (visible.len == 0) {
+            label(windowRow(list, 0), "No matching buffers", styles.role(.status_line));
+            return;
+        }
+        const indices = try frame.alloc(usize, picker.matcher.queryLen());
+        const ids = editor.buffers.keys();
+        const digits = std.fmt.count("{d}", .{@backingInt(ids[ids.len - 1])});
+        for (visible, 0..) |item, index| {
+            const cells = windowRow(list, index);
+            const active = index + picker.top == picker.selected;
+            const base = if (active) styles.role(.picker_active) else text;
+            if (active) {
+                @memset(cells, .{ .style = base });
+                label(cells, "›", theme.overlay(base, edge));
+            }
+            var left: usize = 1;
+            if (cells.len >= digits + 7) {
+                const id = try std.fmt.allocPrint(frame, "{d}", .{@backingInt(item.id)});
+                label(cells[2 + digits - id.len ..], id, base);
+                left = digits + 3;
+            }
+            if (cells.len > left + 1) {
+                if (editor.buffers.get(item.id).?.document.dirty)
+                    label(cells[left..], "+", theme.overlay(base, styles.role(.modified)));
+                left += 2;
+            }
+            if (left >= cells.len) continue;
+            if (indices.len != 0) _ = (try picker.matcher.positions(item.name, indices)).?;
+            drawName(cells[left..], item.name, indices, base, theme.overlay(base, styles.role(.picker_match)));
+        }
+
+        if (preview) {
+            const id = editor.viewOf(picker.current().?).?;
+            const display = Display.init(editor.view(id), .{});
+            const region = panel.child(.{ .x_off = list_width + 1, .y_off = 1, .height = height });
+            for (1..1 + height) |i| label(windowRow(panel, i)[list_width..], "│", edge);
+            const bounds: Area = .{ .width = region.width, .height = height, .gutter = self.numbers != .none };
+            const buffer = display.view.buffer;
+            const options: fie.layout.Options = .{
+                .width = bounds.width - bounds.gutterWidth(buffer),
+                .tab_width = buffer.tab_width,
+            };
+            const top = fie.layout.moveRows(&buffer.document, display.cursor, .up, height / 2, options);
+            try self.drawDocument(frame, region, display, top.visual.range.start);
         }
     }
 
@@ -402,6 +502,47 @@ fn label(cells: []Cell, text: []const u8, style: Style) void {
     }
 }
 
+/// Keep the filename visible on long paths. Match positions refer to
+/// original bytes, not display columns or the truncated suffix.
+fn drawName(cells: []Cell, name: []const u8, positions: []const usize, base: Style, matched: Style) void {
+    var start = name.len;
+    var used: usize = 0;
+    while (start > 0) {
+        const prev = input.previous(name, start);
+        const width = promptWidth(name, prev);
+        if (used + width > cells.len) break;
+        used += width;
+        start = prev;
+    }
+    var x: usize = 0;
+    if (start > 0) {
+        label(cells, "…", base);
+        x = 1;
+        if (used == cells.len) {
+            while (start < name.len and promptWidth(name, start) == 0) start = input.next(name, start);
+            if (start < name.len) start = input.next(name, start);
+        }
+    }
+    var remaining = positions;
+    while (start < name.len and x < cells.len) {
+        var end = input.next(name, start);
+        const cp = std.unicode.utf8Decode(name[start..end]) catch unreachable;
+        const width = fie.width.codePointWidth(cp);
+        if (width == 0) {
+            start = end;
+            continue;
+        }
+        while (end < name.len and promptWidth(name, end) == 0) end = input.next(name, end);
+        while (remaining.len > 0 and remaining[0] < start) remaining = remaining[1..];
+        cells[x] = .{
+            .char = .{ .grapheme = if (control(cp)) "?" else name[start..end], .width = width },
+            .style = if (remaining.len > 0 and remaining[0] < end) matched else base,
+        };
+        x += width;
+        start = end;
+    }
+}
+
 fn drawStatus(frame: Allocator, cells: []Cell, view: *const View, path: []const u8, cursor: usize, line: usize, selection_count: usize, styles: *const Theme) !void {
     const style = styles.role(.status_line);
     @memset(cells, .{ .style = style });
@@ -482,6 +623,87 @@ fn testWindow(screen: *vaxis.Screen) vaxis.Window {
         .height = screen.height,
         .screen = screen,
     };
+}
+
+test "picker previews unsaved text near the hidden cursor, without moving the view or its anchor" {
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var editor = fie.editor.Editor.init(gpa, std.testing.io, tmp.dir, &fie.keymap.default);
+    defer editor.deinit();
+    const hidden = try editor.open("日 editor.zig");
+    const view = editor.view(hidden);
+    try view.pasteText("\n\n\n\n\n\n\n\n\n\n\n\nconst saved = 42;");
+    const original = view.selectionSet().items.items[0];
+    var vp = try Viewport.init(view.buffer, 52, 12);
+    defer vp.deinit();
+    view.buffer.setAnchor(vp.anchor, 3);
+    const current = try editor.scratch();
+    var picker = try Picker.init(&editor);
+    defer picker.deinit();
+    var prompt: Prompt = .{ .prefix = '>' };
+    defer prompt.deinit(gpa);
+    try prompt.insert(gpa, "EDZ");
+    try picker.filter(prompt.text.items);
+
+    var renderer = Renderer.init(&fie.theme.night, .rgb);
+    defer renderer.deinit(gpa);
+    var screen = try vaxis.Screen.init(gpa, .{ .cols = 100, .rows = 16, .x_pixel = 0, .y_pixel = 0 });
+    defer screen.deinit(gpa);
+    @memset(screen.buf, .{ .char = .{ .grapheme = "#", .width = 1 } });
+    var frame = std.heap.ArenaAllocator.init(gpa);
+    defer frame.deinit();
+    try renderer.drawPicker(frame.allocator(), testWindow(&screen), &editor, &picker, &prompt);
+    try std.testing.expectEqualStrings("#", screen.buf[0].char.grapheme);
+    for (screenRow(&screen, screen.height - 2)) |cell| try std.testing.expectEqualStrings("#", cell.char.grapheme);
+    var preview = false;
+    var marked = false;
+    var dirty = false;
+    for (0..screen.height) |y| {
+        const cells = screenRow(&screen, y);
+        for (cells, 0..) |cell, x| {
+            if (x > 50 and x + 1 < cells.len and std.mem.eql(u8, cell.char.grapheme, "4") and std.mem.eql(u8, cells[x + 1].char.grapheme, "2")) preview = true;
+            if (x < 40 and std.mem.eql(u8, cell.char.grapheme, "e") and cell.style.bold and cell.style.bg != .default) marked = true;
+            if (x < 40 and std.mem.eql(u8, cell.char.grapheme, "+")) dirty = true;
+        }
+    }
+    try std.testing.expect(preview and marked and dirty);
+    try std.testing.expectEqual(current, editor.focused.?);
+    try std.testing.expectEqual(hidden, editor.previous.?);
+    try std.testing.expectEqual(original, view.selectionSet().items.items[0]);
+    try std.testing.expectEqual(3, view.buffer.anchor(vp.anchor));
+    try std.testing.expectEqual(52, vp.width);
+}
+
+test "narrow buffer picker hides the preview, clips wide names and clears stale results" {
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var editor = fie.editor.Editor.init(gpa, std.testing.io, tmp.dir, &fie.keymap.default);
+    defer editor.deinit();
+    _ = try editor.open("a very long directory/測試.txt");
+    var picker = try Picker.init(&editor);
+    defer picker.deinit();
+    const prompt: Prompt = .{ .prefix = '>' };
+    var renderer = Renderer.init(&fie.theme.night, .mono);
+    defer renderer.deinit(gpa);
+    var frame = std.heap.ArenaAllocator.init(gpa);
+    defer frame.deinit();
+    for (0..21) |size| {
+        var screen = try vaxis.Screen.init(gpa, .{ .cols = @intCast(size), .rows = @intCast(@min(5, size)), .x_pixel = 0, .y_pixel = 0 });
+        defer screen.deinit(gpa);
+        try renderer.drawPicker(frame.allocator(), testWindow(&screen), &editor, &picker, &prompt);
+        if (size >= 2) try std.testing.expectEqualStrings("›", screenRow(&screen, 1)[0].char.grapheme);
+        if (size == 20) {
+            const row = screenRow(&screen, 1);
+            try std.testing.expectEqualStrings("t", row[19].char.grapheme);
+            try picker.filter("zzz");
+            try renderer.drawPicker(frame.allocator(), testWindow(&screen), &editor, &picker, &prompt);
+            try std.testing.expectEqualStrings("N", row[0].char.grapheme);
+            try std.testing.expect(!row[0].style.reverse);
+            try std.testing.expectEqualStrings(" ", row[19].char.grapheme);
+        }
+    }
 }
 
 test "a nested document region matches full-screen text at the same width without touching its surroundings" {

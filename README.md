@@ -78,6 +78,7 @@ buffers makes the starting buffer the alternate, not the last one skipped.
 |---|---|
 | `:e <path>` | Open or refocus a file, relative to the working directory or absolute. Spaces in the path are literal. |
 | `:new` | Create a new scratch buffer. Keep the old one even if empty. |
+| `:ls` | Open the [buffer picker](#buffer-picker), also bound to `Space b`. |
 | `:bn`, `:bp` | Cycle forward or backward in opening order, wrapping at either end. |
 | `:b 3`, `:b#` | Focus buffer 3, or toggle between the current and previous buffers. |
 | `:bc`, `:bc 3`, `:bc #` | Close the current, numbered or previous buffer. `:bc#` also works. Refuse unsaved changes. |
@@ -96,6 +97,24 @@ focus with `:w ` ready for its filename. Name it and repeat the original
 command. Empty, unmodified scratch buffers don't block saving or quitting.
 Writes proceed in opening order and stop at the first failure. Earlier
 successful writes stand; the editor stays open.
+
+## Buffer picker
+
+Press `Space b` in normal or select mode, or run `:ls`. Type to
+[fuzzy match](#fuzzy-matching) paths or scratch labels. The
+[picker](src/tui/picker.zig) prefers basename matches and ignores ASCII
+case. With an empty query or tied scores, the alternate buffer comes
+first, then the others in opening order. Numbers are stable buffer ids;
+`+` marks unsaved edits.
+
+- `Ctrl-n` / `Ctrl-p` or Down / Up move through results. `Ctrl-d` /
+  `Ctrl-u` move down / up half the visible list. `Ctrl-w` deletes the
+  previous word. Other [prompt editing keys](#line-editing) still work.
+- The preview shows the in-memory document near its cursor, including
+  unsaved edits. Narrow terminals show only the list. Browsing leaves
+  focus, alternate-buffer history, selections and scroll positions alone.
+- Enter focuses the selected result. With no matches, Enter leaves the
+  picker open. `Esc` or `Ctrl-[` cancels without switching buffers.
 
 ## Line editing
 

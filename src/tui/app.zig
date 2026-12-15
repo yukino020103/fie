@@ -6,6 +6,7 @@ const Message = @import("renderer.zig").Message;
 const Depth = @import("theme.zig").Depth;
 const Key = fie.key.Key;
 const Prompt = @import("prompt.zig").Prompt;
+const Picker = @import("picker.zig").Picker;
 const Session = @import("search.zig").Session;
 const Overlay = @import("renderer.zig").Overlay;
 
@@ -18,6 +19,10 @@ pub fn run(process: std.process.Init, editor: *fie.editor.Editor) !void {
     defer app.deinit();
     var frame = std.heap.ArenaAllocator.init(process.gpa);
     defer frame.deinit();
+    // Picker-only frames reuse the document behind the popup. Keep that
+    // frame alive until the next full redraw, including through cancellation.
+    var popup = std.heap.ArenaAllocator.init(process.gpa);
+    defer popup.deinit();
     var term: terminal.Terminal = undefined;
     try term.init(process);
     defer term.deinit();
@@ -55,7 +60,9 @@ pub fn run(process: std.process.Init, editor: *fie.editor.Editor) !void {
         if (quit) return;
 
         const overlay = app.overlay();
-        if (screen.height >= 3 and app.bottom_only) {
+        if (app.focus == .picker and event != .resize) {
+            renderer.drawBottom(screen, null, null);
+        } else if (screen.height >= 3 and app.bottom_only) {
             renderer.drawBottom(screen, app.message, overlay.prompt);
         } else {
             _ = frame.reset(.retain_capacity);
@@ -65,6 +72,10 @@ pub fn run(process: std.process.Init, editor: *fie.editor.Editor) !void {
             app.reveal();
             const name = try Renderer.bufferName(frame.allocator(), editor, id);
             try renderer.draw(frame.allocator(), window, editor.view(id), viewport, name, app.message, overlay);
+        }
+        if (app.focus == .picker) {
+            _ = popup.reset(.retain_capacity);
+            try renderer.drawPicker(popup.allocator(), window, editor, &app.focus.picker, &app.prompt);
         }
         try term.present();
     }
@@ -76,7 +87,7 @@ const App = struct {
     viewports: std.AutoArrayHashMapUnmanaged(ViewId, Viewport) = .empty,
     area: Renderer.Area = .{ .width = 0, .height = 0, .gutter = true },
     feedback: std.ArrayList(u8) = .empty,
-    focus: union(enum) { document, command, search: Session } = .document,
+    focus: union(enum) { document, command, search: Session, picker: Picker } = .document,
     prompt: Prompt = .{ .prefix = ':' },
     message: ?Message = null,
     bottom_only: bool = false,
@@ -91,6 +102,7 @@ const App = struct {
 
     fn deinit(self: *App) void {
         if (self.focus == .search) self.focus.search.deinit();
+        if (self.focus == .picker) self.focus.picker.deinit();
         for (self.viewports.values()) |*vp| vp.deinit();
         self.viewports.deinit(self.editor.gpa);
         self.feedback.deinit(self.editor.gpa);
@@ -115,6 +127,12 @@ const App = struct {
         return .{ .viewport = vp };
     }
 
+    fn pickBuffer(ptr: *anyopaque) std.mem.Allocator.Error!void {
+        const self: *App = @ptrCast(@alignCast(ptr));
+        self.focus = .{ .picker = try Picker.init(self.editor) };
+        self.prompt.reset('>');
+    }
+
     fn open(self: *App, path: ?[]const u8) !void {
         const editor = self.editor;
         const previous = editor.previous;
@@ -131,7 +149,7 @@ const App = struct {
 
     fn overlay(self: *const App) Overlay {
         return .{
-            .prompt = if (self.focus == .document) null else &self.prompt,
+            .prompt = if (self.focus == .command or self.focus == .search) &self.prompt else null,
             .search = if (self.focus == .search) &self.focus.search else null,
         };
     }
@@ -159,6 +177,7 @@ const App = struct {
             self.focus.search.restore();
             self.focus.search.deinit();
         }
+        if (self.focus == .picker) self.focus.picker.deinit();
         self.focus = .document;
     }
 
@@ -169,6 +188,12 @@ const App = struct {
     }
 
     fn promptEvent(self: *App, event: terminal.Event) !bool {
+        if (self.focus == .picker and event == .key) {
+            if (self.editor.keymap.pickerMotion(event.key)) |motion| {
+                self.focus.picker.navigate(motion);
+                return false;
+            }
+        }
         const old_len = self.prompt.text.items.len;
         const at_end = self.prompt.cursor == old_len;
         self.bottom_only = true;
@@ -189,6 +214,13 @@ const App = struct {
                         self.focus = .document;
                         return self.execute(self.prompt.text.items);
                     }
+                    if (self.focus == .picker) {
+                        const number = self.focus.picker.current() orelse return false;
+                        const id = self.editor.viewOf(number) orelse return error.NoSuchBuffer;
+                        self.cancel();
+                        self.editor.focus(id);
+                        return false;
+                    }
                     const session = &self.focus.search;
                     if (!try session.confirm(self.prompt.text.items)) {
                         self.message = .{ .err = "No matches" };
@@ -204,6 +236,7 @@ const App = struct {
         // All prompt edits insert or remove bytes. Cursor motion alone
         // leaves the candidate and document cells unchanged.
         const len = self.prompt.text.items.len;
+        if (self.focus == .picker and len != old_len) try self.focus.picker.filter(self.prompt.text.items);
         if (self.focus == .search and (len != old_len or self.focus.search.stale())) {
             self.bottom_only = false;
             try self.preview(at_end and len > old_len);
@@ -242,7 +275,7 @@ const App = struct {
                         self.focus = .{ .search = try Session.init(view, self.viewport(), if (key.code.char == '/') .forward else .backward, count) };
                     }
                 } else {
-                    try self.editor.handle(key, .{ .provider = .{ .ptr = self, .get = geometry } });
+                    try self.editor.handle(key, .{ .provider = .{ .ptr = self, .get = geometry, .pickBuffer = pickBuffer } });
                     if (self.editor.focused) |id| {
                         if (self.editor.view(id).wrapped) |dir| self.message = wrapMessage(dir);
                     }
@@ -324,6 +357,7 @@ const App = struct {
                 return err;
             },
             .new => try self.open(null),
+            .list => try pickBuffer(self),
             .next => editor.cycle(.next, 1),
             .previous => editor.cycle(.previous, 1),
             .focus => |target| editor.focus(try self.resolve(target)),
@@ -378,6 +412,53 @@ test {
 
 fn press(app: *App, key: Key) !void {
     try std.testing.expect(!try app.dispatch(.{ .key = key }));
+}
+
+test "picker navigation and query editing don't commit until Enter" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var editor = fie.editor.Editor.init(std.testing.allocator, std.testing.io, tmp.dir, &fie.keymap.default);
+    defer editor.deinit();
+    const first = try editor.open("main.zig");
+    const second = try editor.open("editor.zig");
+    const current = try editor.scratch();
+    var app = try App.init(&editor);
+    defer app.deinit();
+    for ("v b") |c| try press(&app, .char(c));
+    const picker = &app.focus.picker;
+    _ = picker.visible(4);
+    try std.testing.expectEqual(editor.bufferId(second), picker.current().?);
+    try press(&app, .ctrlChar('d'));
+    try std.testing.expectEqual(editor.bufferId(current), picker.current().?);
+    try press(&app, .ctrlChar('u'));
+    try std.testing.expectEqual(editor.bufferId(second), picker.current().?);
+    try press(&app, .ctrlChar('n'));
+    try std.testing.expectEqual(editor.bufferId(first), picker.current().?);
+    try press(&app, .ctrlChar('p'));
+    try std.testing.expectEqual(editor.bufferId(second), picker.current().?);
+    try std.testing.expect(!try app.dispatch(.{ .paste = "no such buffer" }));
+    try press(&app, .{ .code = .enter });
+    try std.testing.expect(app.focus == .picker and picker.current() == null);
+    try press(&app, .ctrlChar('w'));
+    try std.testing.expectEqualStrings("no such ", app.prompt.text.items);
+    try press(&app, .ctrlChar('['));
+    try std.testing.expectEqual(current, editor.focused.?);
+    try std.testing.expectEqual(second, editor.previous.?);
+    try std.testing.expectEqual(fie.view.Mode.select, editor.view(current).mode);
+    for (":ls") |c| try press(&app, .char(c));
+    try press(&app, .{ .code = .enter });
+    try press(&app, .{ .code = .down });
+    try std.testing.expectEqual(editor.bufferId(first), app.focus.picker.current().?);
+    try press(&app, .{ .code = .up });
+    try std.testing.expectEqual(editor.bufferId(second), app.focus.picker.current().?);
+    try std.testing.expect(!try app.dispatch(.{ .paste = "MZ" }));
+    try std.testing.expectEqual(current, editor.focused.?);
+    try press(&app, .{ .code = .enter });
+    try std.testing.expectEqual(first, editor.focused.?);
+    try std.testing.expectEqual(current, editor.previous.?);
+    try std.testing.expect(app.focus == .document);
+    for ("i b") |c| try press(&app, .char(c));
+    try std.testing.expectEqual(2, editor.view(first).buffer.document.len());
 }
 
 test "mixed bindings refresh the destination gutter, wrapped movement and viewport after a switch" {

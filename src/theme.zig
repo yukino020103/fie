@@ -42,6 +42,8 @@ pub const Role = enum {
     modified,
     command_line,
     error_message,
+    picker_active,
+    picker_match,
 };
 
 pub const Theme = struct {
@@ -106,6 +108,8 @@ pub fn tokyoNight(comptime solid_background: bool) Theme {
         .modified = .{ .fg = yellow },
         .command_line = .{ .fg = fg },
         .error_message = .{ .fg = red, .bold = true },
+        .picker_active = .{ .fg = fg, .bg = rgb(0x283457) },
+        .picker_match = .{ .fg = cyan, .bold = true },
     }), &.{
         .{ .keyword, .{ .fg = magenta } },
         .{ .function, .{ .fg = blue } },

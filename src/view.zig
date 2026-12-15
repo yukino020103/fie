@@ -154,6 +154,7 @@ pub const View = struct {
         const times = count orelse 1;
         switch (act) {
             .editor => return error.EditorUnavailable,
+            .buffer_picker => return error.FrontendUnavailable,
             .buffer => |buffer_action| switch (buffer_action) {
                 .edit => |text_transform| try self.buffer.edit(self.selections, text_transform),
                 .erase => |deletion| try self.buffer.erase(self.selections, deletion),

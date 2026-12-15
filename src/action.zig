@@ -19,6 +19,8 @@ pub const Context = struct {
 /// operations on the newly focused view.
 pub const Action = union(enum) {
     editor: EditorAction,
+    /// Ask the frontend to present open buffers without changing focus.
+    buffer_picker,
     /// The buffer, at the view's selection set.
     buffer: BufferAction,
     /// The view's selection set.

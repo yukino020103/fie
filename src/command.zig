@@ -11,6 +11,7 @@ pub const Command = union(enum) {
     empty,
     open: []const u8,
     new,
+    list,
     next,
     previous,
     focus: Target,
@@ -39,6 +40,8 @@ pub fn parse(text: []const u8) !Command {
     } };
     const command: Command = if (name.len == 0) .empty else if (is(u8, name, "new"))
         .new
+    else if (is(u8, name, "ls"))
+        .list
     else if (is(u8, name, "bn"))
         .next
     else if (is(u8, name, "bp"))

@@ -18,16 +18,17 @@ pub const ViewId = enum(u32) { _ };
 /// Naming a scratch buffer doesn't change its id. Closed ids are not reused.
 pub const BufferId = enum(u32) { _ };
 
-/// A frontend fits the requested view's viewport on demand. Without a
-/// provider, a headless caller can give all views the same text width.
-pub const Geometry = struct {
+/// Frontend operations available to a binding. A headless caller may
+/// instead supply just a common text width for visual motions.
+pub const Dispatch = struct {
     text_width: usize = 0,
     provider: ?struct {
         ptr: *anyopaque,
         get: *const fn (*anyopaque, ViewId) Context,
+        pickBuffer: *const fn (*anyopaque) Allocator.Error!void,
     } = null,
 
-    fn forView(self: Geometry, id: ViewId) Context {
+    fn forView(self: Dispatch, id: ViewId) Context {
         if (self.provider) |p| return p.get(p.ptr, id);
         return .{ .text_width = self.text_width };
     }
@@ -289,7 +290,7 @@ pub const Editor = struct {
 
     /// Resolve once, but dispatch each action to the then-current view.
     /// A failed action stops the sequence without undoing earlier actions.
-    pub fn handle(self: *Editor, key: Key, geometry: Geometry) !void {
+    pub fn handle(self: *Editor, key: Key, dispatch: Dispatch) !void {
         const origin = self.view(self.focused orelse return);
         switch (origin.resolve(key) orelse return) {
             .character => |c| try origin.typeCharacter(c),
@@ -298,10 +299,15 @@ pub const Editor = struct {
                     try self.perform(act.editor, binding.count);
                     continue;
                 }
+                if (act == .buffer_picker) {
+                    const frontend = dispatch.provider orelse return error.FrontendUnavailable;
+                    try frontend.pickBuffer(frontend.ptr);
+                    return;
+                }
                 const id = self.focused orelse break;
                 const context: Context = switch (act) {
-                    .view => |v| if (v == .half_page) geometry.forView(id) else .{},
-                    .selections => |s| if (s == .move and (s.move.motion == .visual_up or s.move.motion == .visual_down)) geometry.forView(id) else .{},
+                    .view => |v| if (v == .half_page) dispatch.forView(id) else .{},
+                    .selections => |s| if (s == .move and (s.move.motion == .visual_up or s.move.motion == .visual_down)) dispatch.forView(id) else .{},
                     else => .{},
                 };
                 try self.view(id).perform(act, binding.count, binding.register, context);

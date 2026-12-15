@@ -36,12 +36,21 @@ pub const LineEdit = enum {
 
 pub const LineBinding = struct { Key, LineEdit };
 
+pub const PickerMotion = enum { up, down, page_up, page_down };
+pub const PickerBinding = struct { Key, PickerMotion };
+
 /// One table of bindings per mode.
 pub const Keymap = struct {
     normal: []const Binding,
     insert: []const Binding,
     select: []const Binding,
     prompt: []const LineBinding = &.{},
+    picker: []const PickerBinding = &.{},
+
+    pub fn pickerMotion(self: *const Keymap, key: Key) ?PickerMotion {
+        for (self.picker) |binding| if (binding[0].eql(key)) return binding[1];
+        return null;
+    }
 
     pub fn promptAction(self: *const Keymap, key: Key) ?LineEdit {
         for (self.prompt) |binding| if (binding[0].eql(key)) return binding[1];
@@ -154,6 +163,7 @@ const yank: Action = .{ .registers = .yank };
 
 /// Bindings normal and select mode share.
 const shared: []const Binding = &.{
+    .{ .key = .char(' '), .then = .{ .table = &.{bind(.char('b'), &.{.buffer_picker})} } },
     bind(.ctrlChar('6'), &.{.{ .editor = .alternate_or_number }}),
     bind(.ctrlChar('^'), &.{.{ .editor = .alternate_or_number }}),
     bind(.char('*'), &.{.{ .search = .selection }}),
@@ -242,6 +252,14 @@ pub const default: Keymap = .{
         bind(.ctrlChar('['), &.{enter(.normal)}),
     },
     .prompt = &line_keys,
+    .picker = &.{
+        .{ up, .up },
+        .{ down, .down },
+        .{ .ctrlChar('p'), .up },
+        .{ .ctrlChar('n'), .down },
+        .{ .ctrlChar('u'), .page_up },
+        .{ .ctrlChar('d'), .page_down },
+    },
     .insert = &insert_line_keys ++ &[_]Binding{
         bind(.ctrlChar('s'), &.{.{ .view = .checkpoint }}),
         bind(.{ .code = .tab }, &.{edit(.typeAtCursor("\t"))}),
