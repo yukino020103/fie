@@ -3,6 +3,7 @@ const Allocator = std.mem.Allocator;
 const Buffer = @import("buffer.zig").Buffer;
 const Key = @import("key.zig").Key;
 const Context = @import("action.zig").Context;
+const EditorAction = @import("action.zig").EditorAction;
 const keymap = @import("keymap.zig");
 const Keymap = keymap.Keymap;
 const Languages = @import("language.zig").Languages;
@@ -16,6 +17,21 @@ pub const ViewId = enum(u32) { _ };
 /// One document in an editor, numbered from one in creation order.
 /// Naming a scratch buffer doesn't change its id. Closed ids are not reused.
 pub const BufferId = enum(u32) { _ };
+
+/// A frontend fits the requested view's viewport on demand. Without a
+/// provider, a headless caller can give all views the same text width.
+pub const Geometry = struct {
+    text_width: usize = 0,
+    provider: ?struct {
+        ptr: *anyopaque,
+        get: *const fn (*anyopaque, ViewId) Context,
+    } = null,
+
+    fn forView(self: Geometry, id: ViewId) Context {
+        if (self.provider) |p| return p.get(p.ptr, id);
+        return .{ .text_width = self.text_width };
+    }
+};
 
 const OpenView = struct {
     ptr: *View,
@@ -152,18 +168,35 @@ pub const Editor = struct {
         if (self.focused) |old| self.view(old).clearPending();
         self.previous = self.focused;
         self.focused = id;
+        self.view(id).wrapped = null;
     }
 
-    /// Step through buffers in creation order, not by consecutive ids.
-    pub fn cycle(self: *Editor, direction: enum { next, previous }) void {
+    /// Jump once in opening order. Intermediate buffers never become
+    /// alternate targets, even with a count greater than the buffer count.
+    pub fn cycle(self: *Editor, direction: enum { next, previous }, count: usize) void {
         const current = self.focused orelse return;
         const ids = self.buffers.keys();
+        const step = count % ids.len;
+        if (step == 0) return;
         const index = self.buffers.getIndex(self.bufferId(current)).?;
-        const to = switch (direction) {
-            .next => (index + 1) % ids.len,
-            .previous => if (index == 0) ids.len - 1 else index - 1,
-        };
+        const forward = if (direction == .next) step else ids.len - step;
+        const until_wrap = ids.len - index;
+        const to = if (forward >= until_wrap) forward - until_wrap else index + forward;
         self.focus(self.viewOf(ids[to]).?);
+    }
+
+    pub fn perform(self: *Editor, act: EditorAction, count: ?usize) !void {
+        switch (act) {
+            .next_buffer => self.cycle(.next, count orelse 1),
+            .previous_buffer => self.cycle(.previous, count orelse 1),
+            .alternate_buffer, .alternate_or_number => {
+                const target = if (act == .alternate_or_number and count != null) blk: {
+                    const n = std.math.cast(u32, count.?) orelse return error.NoSuchBuffer;
+                    break :blk self.viewOf(@fromBackingInt(n)) orelse return error.NoSuchBuffer;
+                } else self.previous orelse return error.NoAlternate;
+                self.focus(target);
+            },
+        }
     }
 
     pub fn dirtyCount(self: *const Editor) usize {
@@ -254,9 +287,26 @@ pub const Editor = struct {
         }
     }
 
-    /// Pass `key` to the focused view; with none, nothing happens.
-    pub fn handle(self: *Editor, key: Key, context: Context) !void {
-        if (self.focused) |id| try self.view(id).handle(key, context);
+    /// Resolve once, but dispatch each action to the then-current view.
+    /// A failed action stops the sequence without undoing earlier actions.
+    pub fn handle(self: *Editor, key: Key, geometry: Geometry) !void {
+        const origin = self.view(self.focused orelse return);
+        switch (origin.resolve(key) orelse return) {
+            .character => |c| try origin.typeCharacter(c),
+            .binding => |binding| for (binding.actions) |act| {
+                if (act == .editor) {
+                    try self.perform(act.editor, binding.count);
+                    continue;
+                }
+                const id = self.focused orelse break;
+                const context: Context = switch (act) {
+                    .view => |v| if (v == .half_page) geometry.forView(id) else .{},
+                    .selections => |s| if (s == .move and (s.move.motion == .visual_up or s.move.motion == .visual_down)) geometry.forView(id) else .{},
+                    else => .{},
+                };
+                try self.view(id).perform(act, binding.count, binding.register, context);
+            },
+        }
     }
 
     /// The absolute path the editor knows the file at `path` by.
@@ -467,6 +517,102 @@ test "allocation failure never publishes a partial scratch buffer or file associ
     }.firstWrite, .{});
 }
 
+test "gn and gp count open buffers, make one jump, and preserve the alternate over full cycles" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var editor: Editor = .init(std.testing.allocator, std.testing.io, tmp.dir, &keymap.default);
+    defer editor.deinit();
+    const a = try editor.scratch();
+    try press(&editor, "gngp");
+    try std.testing.expectError(error.NoAlternate, press(&editor, "ga"));
+    const b = try editor.scratch();
+    const c = try editor.scratch();
+    const d = try editor.scratch();
+    try editor.close(b, false);
+    editor.focusFirst();
+
+    try press(&editor, "2gn");
+    try std.testing.expectEqual(d, editor.focused.?);
+    try std.testing.expectEqual(a, editor.previous.?);
+    try press(&editor, "3gpga");
+    try std.testing.expectEqual(a, editor.focused.?);
+    try std.testing.expectEqual(d, editor.previous.?);
+    try press(&editor, "5gp");
+    try std.testing.expectEqual(c, editor.focused.?);
+    try std.testing.expectEqual(a, editor.previous.?);
+    try press(&editor, "99999999999999999999999999999999999gn");
+    // Saturated usize is divisible by three on both 32- and 64-bit targets.
+    try std.testing.expectEqual(c, editor.focused.?);
+    try std.testing.expectEqual(a, editor.previous.?);
+    try press(&editor, "2g<esc>gn");
+    try std.testing.expectEqual(d, editor.focused.?);
+    try press(&editor, "gzgp");
+    try std.testing.expectEqual(c, editor.focused.?);
+    for (editor.buffers.values()) |buf| {
+        try std.testing.expect(!buf.document.dirty);
+        try std.testing.expectEqual(0, buf.history.entries.items.len);
+    }
+}
+
+test "counted Ctrl-6 and Ctrl-^ use stable ids rather than opening order" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var editor: Editor = .init(std.testing.allocator, std.testing.io, tmp.dir, &keymap.default);
+    defer editor.deinit();
+    const first = try editor.scratch();
+    const closed = try editor.scratch();
+    const third = try editor.scratch();
+    try editor.close(closed, false);
+    editor.focusFirst();
+    try std.testing.expectError(error.NoAlternate, editor.handle(.ctrlChar('6'), .{}));
+    try press(&editor, "3");
+    try editor.handle(.ctrlChar('^'), .{});
+    try std.testing.expectEqual(third, editor.focused.?);
+    try press(&editor, "2");
+    try std.testing.expectError(error.NoSuchBuffer, editor.handle(.ctrlChar('6'), .{}));
+    try std.testing.expectEqual(third, editor.focused.?);
+    try std.testing.expectEqual(first, editor.previous.?);
+    try editor.handle(.ctrlChar('6'), .{});
+    try std.testing.expectEqual(first, editor.focused.?);
+    try editor.handle(.ctrlChar('^'), .{});
+    try std.testing.expectEqual(third, editor.focused.?);
+    try press(&editor, "1");
+    try editor.handle(.ctrlChar('6'), .{});
+    try std.testing.expectEqual(first, editor.focused.?);
+}
+
+test "a binding keeps its register across a focus change and stops on the first error" {
+    const map: Keymap = .{
+        .normal = &.{
+            .{ .key = .char('"'), .then = .{ .actions = &.{.{ .view = .await_register }} } },
+            .{ .key = .char('t'), .then = .{ .actions = &.{
+                .{ .registers = .yank },
+                .{ .editor = .next_buffer },
+                .{ .registers = .{ .paste = .after } },
+                .{ .view = .{ .half_page = .down } },
+                .{ .editor = .previous_buffer },
+            } } },
+        },
+        .select = &.{},
+        .insert = &.{},
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "first", .data = "日" });
+    var editor: Editor = .init(std.testing.allocator, std.testing.io, tmp.dir, &map);
+    defer editor.deinit();
+    const first = try editor.open("first");
+    const second = try editor.scratch();
+    editor.focusFirst();
+    try std.testing.expectError(error.LayoutUnavailable, press(&editor, "\"zt"));
+    try std.testing.expectEqual(second, editor.focused.?);
+    try std.testing.expectEqualStrings("日", editor.registers.get('z')[0]);
+    try expectText(editor.view(second).buffer, "日");
+    try std.testing.expect(!editor.view(first).buffer.document.dirty);
+    try std.testing.expect(editor.view(first).register == null);
+    try std.testing.expect(editor.view(second).register == null);
+}
+
 test "cycle in opening order through gaps, prefer alternate on close, otherwise next neighbor" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -481,17 +627,17 @@ test "cycle in opening order through gaps, prefer alternate on close, otherwise 
     try std.testing.expect(editor.previous == null);
     try editor.close(a, false);
     try std.testing.expectEqual(b, editor.focused.?);
-    editor.cycle(.previous);
+    editor.cycle(.previous, 1);
     try std.testing.expectEqual(d, editor.focused.?);
     try editor.saveNew(d, "named");
-    editor.cycle(.next);
+    editor.cycle(.next, 1);
     try std.testing.expectEqual(b, editor.focused.?);
     try editor.close(c, false);
     try std.testing.expectEqual(d, editor.previous.?);
     try editor.close(b, false);
     try std.testing.expectEqual(d, editor.focused.?);
     try std.testing.expect(editor.previous == null);
-    editor.cycle(.next);
+    editor.cycle(.next, 1);
     try std.testing.expectEqual(d, editor.focused.?);
     try std.testing.expect(editor.previous == null);
 }

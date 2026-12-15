@@ -67,6 +67,13 @@ target. With several buffers, `[N]` before a filename is its stable buffer
 number, not its position. Scratch labels always show their number. `#`
 means the previously focused buffer; initially there is none.
 
+In normal and select modes, `gn` and `gp` go to the next and previous
+buffer. A count jumps directly in opening order, wrapping across the ends.
+`ga`, `Ctrl-6` and `Ctrl-^` toggle the alternate buffer. With a count,
+`Ctrl-6` and `Ctrl-^` go to that stable number instead: `3 Ctrl-6` is
+`:b 3`. A full cycle keeps the previous alternate. A jump over several
+buffers makes the starting buffer the alternate, not the last one skipped.
+
 | Command | Action |
 |---|---|
 | `:e <path>` | Open or refocus a file, relative to the working directory or absolute. Spaces in the path are literal. |
@@ -726,7 +733,9 @@ the keys are in [src/keymap.zig](src/keymap.zig) and actions in
   a nonempty viewport. In insert mode and prompts `Ctrl-u` still deletes
   back to the start.
 - **Insert mode types at each block cursor,** as Helix does; Backspace
-  deletes the character before it, and the arrows move it. The keys into
+  deletes the character before it, and the arrows move it. `Ctrl-n` and
+  `Ctrl-p` move down and up one visual row, just like Down and Up, including
+  within a wrapped line. `Ctrl-f` and `Ctrl-b` move by character. The keys into
   insert mode place the cursors first: `i` turns each selection backward,
   so its cursor is on its first character; `I` puts a cursor on its line's
   first non-blank character, or its start on a blank line; `A` on its
@@ -739,10 +748,13 @@ the keys are in [src/keymap.zig](src/keymap.zig) and actions in
   the selection; leaving insert mode gives that character back. A
   non-empty last selection that ends the text first gets a line break
   after it to take in, which joins the typing session's undo step.
-- **Keys go through the current mode's table.** A key is bound either to a
-  list of actions, performed in order until one fails, or to a nested table
-  that waits for the next key, as `g` does. The keys follow Helix's for what
-  fie can do so far.
+- **Keys go through the current mode's table.** `View.resolve` returns a
+  literal character or an action list with its count and register. A
+  pending prefix such as `g` waits for another key. `Editor.handle`
+  resolves a binding once and runs the actions in order until one fails.
+  Earlier actions stand. Each action targets the view focused at that
+  step; a visual motion gets that view's current geometry from the
+  frontend. A standalone view cannot execute editor actions.
 - **Counts follow Helix.** In normal and select mode a digit that isn't
   bound adds to a count, and `0` only continues one. Each action decides
   what a count means: moves by characters, lines or words and line

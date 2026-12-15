@@ -171,6 +171,8 @@ pub const Terminal = struct {
 fn translate(key: vaxis.Key) ?Event {
     const mods = key.mods;
     if (mods.super or mods.hyper or mods.meta) return null;
+    // Traditional terminals send a single record-separator byte for Ctrl-^.
+    if (key.codepoint == 0x1e) return .{ .key = .{ .code = .{ .char = '^' }, .ctrl = true, .alt = mods.alt } };
     const code: Key.Code = switch (key.codepoint) {
         vaxis.Key.escape => .escape,
         vaxis.Key.enter, vaxis.Key.kp_enter => .enter,
@@ -212,6 +214,9 @@ test "terminal input distinguishes shortcuts, produced characters and non-charac
     try std.testing.expectEqual(Key.char('A'), translate(.{ .codepoint = 'a', .mods = .{ .shift = true }, .text = "A" }).?.key);
     try std.testing.expectEqual(Key.char(':'), translate(.{ .codepoint = ';', .mods = .{ .shift = true }, .shifted_codepoint = ':' }).?.key);
     try std.testing.expectEqual(Key.ctrlChar('s'), translate(.{ .codepoint = 's', .mods = .{ .ctrl = true } }).?.key);
+    try std.testing.expectEqual(Key.ctrlChar('^'), translate(.{ .codepoint = 0x1e, .text = "\x1e" }).?.key);
+    try std.testing.expectEqual(Key.ctrlChar('6'), translate(.{ .codepoint = '6', .mods = .{ .ctrl = true } }).?.key);
+    try std.testing.expectEqual(Key.ctrlChar('^'), translate(.{ .codepoint = '6', .shifted_codepoint = '^', .mods = .{ .ctrl = true, .shift = true } }).?.key);
     try std.testing.expectEqual(Key.altChar('j'), translate(.{ .codepoint = 'j', .mods = .{ .alt = true } }).?.key);
     try std.testing.expectEqual(Key{ .code = .left, .shift = true }, translate(.{ .codepoint = vaxis.Key.left, .mods = .{ .shift = true } }).?.key);
     try std.testing.expectEqualStrings("e\u{301}", translate(.{ .codepoint = vaxis.Key.multicodepoint, .text = "e\u{301}" }).?.text);

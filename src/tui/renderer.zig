@@ -59,14 +59,28 @@ pub const Renderer = struct {
         return std.fmt.allocPrint(frame, "[{d}] {s}", .{ number, file.path });
     }
 
-    /// The viewport supplies the same text width for drawing and key dispatch.
-    pub fn fit(self: *const Renderer, viewport: *Viewport, screen: *const vaxis.Screen) void {
-        const digits = std.fmt.count("{d}", .{viewport.buffer.document.lineCount()});
-        const gutter = @max(3, digits) + 1;
-        viewport.width = if (self.numbers != .none and screen.width > gutter) screen.width - gutter else screen.width;
-        // Keep at least one text row. At two rows, messages and prompts
-        // temporarily replace the status. At one they replace the text.
-        viewport.height = if (screen.height >= 3) screen.height - 2 else @min(1, screen.height);
+    /// The gutter depends on the destination buffer's line count. A switch
+    /// can change the available width even without a terminal resize.
+    pub const Area = struct {
+        width: usize,
+        height: usize,
+        gutter: bool,
+
+        pub fn fit(self: Area, viewport: *Viewport) void {
+            const columns = if (self.gutter) @max(3, std.fmt.count("{d}", .{viewport.buffer.document.lineCount()})) + 1 else 0;
+            viewport.width = if (self.width > columns) self.width - columns else self.width;
+            viewport.height = self.height;
+        }
+    };
+
+    pub fn area(self: *const Renderer, screen: *const vaxis.Screen) Area {
+        return .{
+            .width = screen.width,
+            // Keep one text row on tiny screens, otherwise reserve two
+            // rows for status and prompts.
+            .height = if (screen.height >= 3) screen.height - 2 else @min(1, screen.height),
+            .gutter = self.numbers != .none,
+        };
     }
 
     /// Keep frame storage and document bytes alive while reusing these
@@ -415,7 +429,7 @@ test "Zig syntax survives selection, soft wrap, clipping, edits and history" {
     defer frame.deinit();
     var renderer = Renderer.init(&fie.theme.night, .rgb);
     defer renderer.deinit(gpa);
-    renderer.fit(&vp, &screen);
+    renderer.area(&screen).fit(&vp);
     try renderer.draw(frame.allocator(), &screen, &view, &vp, "a.zig", null, .{});
     const first = screenRow(&screen, 0)[4..];
     const second = screenRow(&screen, 1)[4..];
@@ -488,7 +502,7 @@ test "plain text, empty space, gutter and status share the chosen background" {
         const source = comptime fie.theme.tokyoNight(solid);
         var renderer = Renderer.init(&source, .rgb);
         defer renderer.deinit(gpa);
-        renderer.fit(&vp, &screen);
+        renderer.area(&screen).fit(&vp);
         try renderer.draw(frame.allocator(), &screen, &view, &vp, "notes", null, .{});
         const expected: vaxis.Color = if (solid) .{ .rgb = .{ 0x1a, 0x1b, 0x26 } } else .default;
         for (screen.buf, 0..) |cell, i| {
@@ -519,7 +533,7 @@ test "search paints overlapping matches crossing both viewport edges without cov
     defer frame.deinit();
     var renderer = Renderer.init(&fie.theme.night, .rgb);
     defer renderer.deinit(gpa);
-    renderer.fit(&vp, &screen);
+    renderer.area(&screen).fit(&vp);
     buf.setAnchor(vp.anchor, 8);
     try view.handle(.char('*'), .{});
     try renderer.draw(frame.allocator(), &screen, &view, &vp, "a", null, .{});
@@ -562,7 +576,7 @@ test "hybrid gutter counts document lines in insert mode, even on a continuation
     defer frame.deinit();
     var renderer = Renderer.init(&fie.theme.night, .rgb);
     defer renderer.deinit(gpa);
-    renderer.fit(&vp, &screen);
+    renderer.area(&screen).fit(&vp);
     try renderer.draw(frame.allocator(), &screen, &view, &vp, "a", null, .{});
     for ([_][]const u8{ "2", "1", "3", "↪", "1" }, 0..) |number, row| {
         try std.testing.expectEqualStrings(number, screenRow(&screen, row)[2].char.grapheme);
@@ -582,7 +596,7 @@ test "hybrid gutter counts document lines in insert mode, even on a continuation
     try renderer.draw(frame.allocator(), &screen, &view, &vp, "a", null, .{});
     try std.testing.expectEqualStrings("0", screenRow(&screen, 2)[2].char.grapheme);
     renderer.numbers = .none;
-    renderer.fit(&vp, &screen);
+    renderer.area(&screen).fit(&vp);
     try renderer.draw(frame.allocator(), &screen, &view, &vp, "a", null, .{});
     try std.testing.expectEqualStrings("o", screenRow(&screen, 0)[0].char.grapheme);
 }
@@ -606,7 +620,7 @@ test "wide and tab cursors, marks, selection styling and control bytes" {
     defer frame.deinit();
     var renderer = Renderer.init(&fie.theme.night, .rgb);
     defer renderer.deinit(gpa);
-    renderer.fit(&vp, &screen);
+    renderer.area(&screen).fit(&vp);
     try renderer.draw(frame.allocator(), &screen, &view, &vp, "\x1b[2J", null, .{});
     const cells = screenRow(&screen, 0)[4..];
     for (cells[0..4]) |cell| try std.testing.expect(cell.style.bg != .default);
@@ -643,7 +657,7 @@ test "small screens prioritize a text row and the active prompt over status" {
     for (0..5) |size| {
         var screen = try vaxis.Screen.init(gpa, .{ .cols = @intCast(size), .rows = @intCast(size), .x_pixel = 0, .y_pixel = 0 });
         defer screen.deinit(gpa);
-        renderer.fit(&vp, &screen);
+        renderer.area(&screen).fit(&vp);
         vp.revealCursor(&view);
         try renderer.draw(frame.allocator(), &screen, &view, &vp, "file", null, .{});
         try std.testing.expectEqual(size, vp.width);

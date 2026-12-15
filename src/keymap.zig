@@ -120,6 +120,9 @@ fn motions(comptime extend: bool) []const Binding {
             bind(.char('s'), move(.first_non_blank, extend)),
             bind(.char('g'), move(.{ .line_number = 1 }, extend)),
             bind(.char('e'), move(.last_line, extend)),
+            bind(.char('n'), &.{.{ .editor = .next_buffer }}),
+            bind(.char('p'), &.{.{ .editor = .previous_buffer }}),
+            bind(.char('a'), &.{.{ .editor = .alternate_buffer }}),
         } } },
         bind(.char('w'), move(.{ .next_word_start = 1 }, extend)),
         bind(.char('b'), move(.{ .previous_word_start = 1 }, extend)),
@@ -151,6 +154,8 @@ const yank: Action = .{ .registers = .yank };
 
 /// Bindings normal and select mode share.
 const shared: []const Binding = &.{
+    bind(.ctrlChar('6'), &.{.{ .editor = .alternate_or_number }}),
+    bind(.ctrlChar('^'), &.{.{ .editor = .alternate_or_number }}),
     bind(.char('*'), &.{.{ .search = .selection }}),
     bind(.char('n'), &.{.{ .search = .next }}),
     bind(.char('N'), &.{.{ .search = .previous }}),
@@ -242,6 +247,8 @@ pub const default: Keymap = .{
         bind(.{ .code = .tab }, &.{edit(.typeAtCursor("\t"))}),
         bind(up, move(.{ .visual_up = 1 }, false)),
         bind(down, move(.{ .visual_down = 1 }, false)),
+        bind(.ctrlChar('p'), move(.{ .visual_up = 1 }, false)),
+        bind(.ctrlChar('n'), move(.{ .visual_down = 1 }, false)),
     },
 };
 

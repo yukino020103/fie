@@ -21,6 +21,17 @@ const search = @import("search.zig");
 
 pub const Mode = enum { normal, insert, select };
 
+/// Resolution borrows actions from the keymap, not from the originating
+/// view. Count and register belong to this binding even if focus changes.
+pub const Resolved = union(enum) {
+    character: u21,
+    binding: struct {
+        actions: []const Action,
+        count: ?usize,
+        register: ?u21,
+    },
+};
+
 /// One person's view of a buffer: a selection set in it, a mode, and the
 /// keys typed so far of a binding that isn't complete. Keys go through the
 /// current mode's table of `keymap` into actions.
@@ -72,68 +83,66 @@ pub const View = struct {
         return self.buffer.selectionSet(self.selections);
     }
 
-    /// Handle one key. A key bound to actions performs them with the count
-    /// and register typed before it; a key bound to a table waits for the
-    /// next key. After `"`, a character without Ctrl or Alt names the
-    /// register, and any other key cancels it and the count. In normal and
-    /// select mode an unbound digit adds to the count, `0` only after
-    /// another digit; in insert mode an unbound character without Ctrl or
-    /// Alt is typed. Any other unbound key cancels a count, prefix or
-    /// register.
-    pub fn handle(self: *View, key: Key, context: Context) !void {
+    /// Resolve one key without executing actions. Prefixes, counts and
+    /// register names update pending input but produce no command yet.
+    pub fn resolve(self: *View, key: Key) ?Resolved {
         self.wrapped = null;
         if (self.awaiting_register) {
             self.awaiting_register = false;
             switch (key.code) {
                 .char => |c| if (!key.ctrl and !key.alt) {
                     self.register = c;
-                    return;
+                    return null;
                 },
                 else => {},
             }
             self.clearPending();
-            return;
+            return null;
         }
         const bindings = self.prefix orelse self.keymap.table(self.mode);
         if (keymap.lookup(bindings, key)) |then| switch (then) {
             .table => |nested| {
                 self.prefix = nested;
-                return;
+                return null;
             },
             .actions => |actions| {
-                const count = self.count;
-                self.count = null;
-                self.prefix = null;
-                // The register lasts for these actions, unless they wait
-                // for another.
-                defer if (!self.awaiting_register) {
-                    self.register = null;
-                };
-                // Actions stop at the first error; the ones before it stay.
-                for (actions) |each| try self.perform(each, count, context);
-                return;
+                defer self.clearPending();
+                return .{ .binding = .{ .actions = actions, .count = self.count, .register = self.register } };
             },
         };
 
         const was_prefixed = self.prefix != null;
         const count = self.count;
         self.clearPending();
-        if (was_prefixed or key.ctrl or key.alt) return;
+        if (was_prefixed or key.ctrl or key.alt) return null;
         const c = switch (key.code) {
             .char => |c| c,
-            else => return,
+            else => return null,
         };
         switch (self.mode) {
             .normal, .select => if (c >= '0' and c <= '9' and (c != '0' or count != null)) {
                 self.count = (count orelse 0) *| 10 +| (c - '0');
             },
-            .insert => {
-                var bytes: [4]u8 = undefined;
-                // A key holds a Unicode scalar value.
-                const len = std.unicode.utf8Encode(c, &bytes) catch unreachable;
-                try self.perform(.{ .buffer = .{ .edit = .typeAtCursor(bytes[0..len]) } }, null, context);
+            .insert => return .{ .character = c },
+        }
+        return null;
+    }
+
+    /// A standalone view has no editor to change focus. Editor.handle
+    /// dispatches bindings for views that belong to an editor.
+    pub fn handle(self: *View, key: Key, context: Context) !void {
+        switch (self.resolve(key) orelse return) {
+            .character => |c| try self.typeCharacter(c),
+            .binding => |binding| for (binding.actions) |act| {
+                try self.perform(act, binding.count, binding.register, context);
             },
         }
+    }
+
+    pub fn typeCharacter(self: *View, c: u21) !void {
+        var bytes: [4]u8 = undefined;
+        const len = std.unicode.utf8Encode(c, &bytes) catch unreachable;
+        try self.buffer.edit(self.selections, .typeAtCursor(bytes[0..len]));
     }
 
     /// Carry out `action`. Moves by characters, lines or words and line
@@ -141,9 +150,10 @@ pub const View = struct {
     /// matches, undo and redo repeat, paste and replace repeat each value,
     /// and `await_register` keeps it for the next key; other actions ignore it.
     /// Visual motions need a text width; half-page jumps need a viewport.
-    pub fn perform(self: *View, act: Action, count: ?usize, context: Context) !void {
+    pub fn perform(self: *View, act: Action, count: ?usize, register: ?u21, context: Context) !void {
         const times = count orelse 1;
         switch (act) {
+            .editor => return error.EditorUnavailable,
             .buffer => |buffer_action| switch (buffer_action) {
                 .edit => |text_transform| try self.buffer.edit(self.selections, text_transform),
                 .erase => |deletion| try self.buffer.erase(self.selections, deletion),
@@ -204,7 +214,7 @@ pub const View = struct {
                 self.show_matches = true;
             },
             .registers => |register_action| {
-                const name = self.register orelse Registers.default;
+                const name = register orelse Registers.default;
                 switch (register_action) {
                     .yank => try self.yank(name),
                     .paste => |where| try self.paste(name, where, times),
@@ -1028,6 +1038,27 @@ test "visual keys count wrapped rows, extend and switch goals with logical movem
     // Insert-mode arrows also cross soft wraps, without splitting the undo step.
     try pressWith(&view, "i<up>X<down>Y<esc>", context);
     try expectText(&buffer, "abcdXefghYijk\n0123456789");
+    try press(&view, "u");
+    try expectText(&buffer, "abcdefghijk\n0123456789");
+}
+
+test "Ctrl-n and Ctrl-p move within wrapped lines in insert mode and preserve the goal" {
+    const gpa = std.testing.allocator;
+    var buffer = try Buffer.init(gpa, "abcdefghijk\n0123456789", null);
+    defer buffer.deinit();
+    var registers: Registers = .init(gpa);
+    defer registers.deinit();
+    var state: search.Search = .{ .gpa = gpa };
+    defer state.deinit();
+    var view = try View.init(&buffer, .point(2), &keymap.default, &registers, &state);
+    defer view.deinit();
+    const context: Context = .{ .text_width = 8 };
+    try pressWith(&view, "i<C-n>", context);
+    try std.testing.expectEqual(8, view.selectionSet().items.items[0].cursor(&buffer.document));
+    try pressWith(&view, "<C-n>", context);
+    try std.testing.expectEqual(14, view.selectionSet().items.items[0].cursor(&buffer.document));
+    try pressWith(&view, "<C-p><C-p>X<C-f><C-b>Y<esc>", context);
+    try expectText(&buffer, "abXYcdefghijk\n0123456789");
     try press(&view, "u");
     try expectText(&buffer, "abcdefghijk\n0123456789");
 }

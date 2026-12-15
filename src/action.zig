@@ -15,9 +15,10 @@ pub const Context = struct {
 };
 
 /// What a key, a command palette entry or an agent asks fie to do, tagged by
-/// the target that carries it out. Each target's owner handles its own
-/// kind; today that is `View`, which owns a selection set in a buffer.
+/// the target that carries it out. A binding can mix focus changes and
+/// operations on the newly focused view.
 pub const Action = union(enum) {
+    editor: EditorAction,
     /// The buffer, at the view's selection set.
     buffer: BufferAction,
     /// The view's selection set.
@@ -30,6 +31,14 @@ pub const Action = union(enum) {
     registers: RegisterAction,
     /// The last literal search shared by the editor's views.
     search: SearchAction,
+};
+
+pub const EditorAction = enum {
+    next_buffer,
+    previous_buffer,
+    alternate_buffer,
+    /// Without a count, alternate. With a count, use the stable buffer id.
+    alternate_or_number,
 };
 
 pub const SearchAction = enum { selection, next, previous };

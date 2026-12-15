@@ -27,6 +27,8 @@ pub fn run(process: std.process.Init, editor: *fie.editor.Editor) !void {
     defer renderer.deinit(process.gpa);
     while (true) {
         const event = try term.nextEvent();
+        const screen = term.window().screen;
+        app.area = renderer.area(screen);
         const quit = app.dispatch(event) catch |err| failed: {
             if (app.message == null) app.message = .{ .err = switch (err) {
                 error.UnsavedChanges => "Unsaved changes. Use :wa to save or :q! to discard all.",
@@ -51,7 +53,6 @@ pub fn run(process: std.process.Init, editor: *fie.editor.Editor) !void {
         };
         if (quit) return;
 
-        const screen = term.window().screen;
         const overlay = app.overlay();
         if (screen.height >= 3 and app.bottom_only) {
             renderer.drawBottom(screen, app.message, overlay.prompt);
@@ -59,7 +60,7 @@ pub fn run(process: std.process.Init, editor: *fie.editor.Editor) !void {
             _ = frame.reset(.retain_capacity);
             const viewport = app.viewport();
             const id = editor.focused.?;
-            renderer.fit(viewport, screen);
+            app.area.fit(viewport);
             app.reveal();
             const name = try Renderer.bufferName(frame.allocator(), editor, id);
             try renderer.draw(frame.allocator(), screen, editor.view(id), viewport, name, app.message, overlay);
@@ -72,6 +73,7 @@ pub fn run(process: std.process.Init, editor: *fie.editor.Editor) !void {
 const App = struct {
     editor: *fie.editor.Editor,
     viewports: std.AutoArrayHashMapUnmanaged(ViewId, Viewport) = .empty,
+    area: Renderer.Area = .{ .width = 0, .height = 0, .gutter = true },
     feedback: std.ArrayList(u8) = .empty,
     focus: union(enum) { document, command, search: Session } = .document,
     prompt: Prompt = .{ .prefix = ':' },
@@ -103,6 +105,13 @@ const App = struct {
     // grow or shrink the map, never a prompt while a preview is active.
     fn viewport(self: *App) *Viewport {
         return self.viewports.getPtr(self.editor.focused.?).?;
+    }
+
+    fn geometry(ptr: *anyopaque, id: ViewId) fie.action.Context {
+        const self: *App = @ptrCast(@alignCast(ptr));
+        const vp = self.viewports.getPtr(id).?;
+        self.area.fit(vp);
+        return .{ .viewport = vp };
     }
 
     fn open(self: *App, path: ?[]const u8) !void {
@@ -232,8 +241,10 @@ const App = struct {
                         self.focus = .{ .search = try Session.init(view, self.viewport(), if (key.code.char == '/') .forward else .backward, count) };
                     }
                 } else {
-                    try self.editor.handle(key, .{ .viewport = self.viewport() });
-                    if (view.wrapped) |dir| self.message = wrapMessage(dir);
+                    try self.editor.handle(key, .{ .provider = .{ .ptr = self, .get = geometry } });
+                    if (self.editor.focused) |id| {
+                        if (self.editor.view(id).wrapped) |dir| self.message = wrapMessage(dir);
+                    }
                 }
             },
             .text, .paste => |text| {
@@ -312,8 +323,8 @@ const App = struct {
                 return err;
             },
             .new => try self.open(null),
-            .next => editor.cycle(.next),
-            .previous => editor.cycle(.previous),
+            .next => editor.cycle(.next, 1),
+            .previous => editor.cycle(.previous, 1),
             .focus => |target| editor.focus(try self.resolve(target)),
             .close => |close| {
                 const target = try self.resolve(close.target);
@@ -366,6 +377,69 @@ test {
 
 fn press(app: *App, key: Key) !void {
     try std.testing.expect(!try app.dispatch(.{ .key = key }));
+}
+
+test "mixed bindings refresh the destination gutter, wrapped movement and viewport after a switch" {
+    const map: fie.keymap.Keymap = .{
+        .normal = &.{.{ .key = .char('m'), .then = .{ .actions = &.{
+            .{ .editor = .next_buffer },
+            .{ .selections = .{ .move = .{ .motion = .{ .visual_down = 1 }, .extend = false } } },
+            .{ .view = .{ .half_page = .down } },
+        } } }},
+        .select = &.{},
+        .insert = &.{},
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var text: [1015]u8 = @splat('\n');
+    @memcpy(text[0..15], "abcdefghijklmno");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "long", .data = &text });
+    var editor = fie.editor.Editor.init(std.testing.allocator, std.testing.io, tmp.dir, &map);
+    defer editor.deinit();
+    const first = try editor.scratch();
+    const second = try editor.open("long");
+    editor.focusFirst();
+    var app = try App.init(&editor);
+    defer app.deinit();
+    app.area = .{ .width = 13, .height = 2, .gutter = true };
+    app.area.fit(app.viewport());
+    // The initial viewport has 9 text columns. The previously hidden file
+    // needs a five-column gutter, so its rows begin at bytes 0, 8 and 12.
+    try press(&app, .char('m'));
+    try std.testing.expectEqual(second, editor.focused.?);
+    const v = editor.view(second);
+    try std.testing.expectEqual(12, v.selectionSet().items.items[0].cursor(&v.buffer.document));
+    try std.testing.expectEqual(8, v.buffer.anchor(app.viewport().anchor));
+    const origin = app.viewports.get(first).?;
+    try std.testing.expectEqual(0, origin.buffer.anchor(origin.anchor));
+}
+
+test "switches preserve select mode and never display an old search wrap on return" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "one", .data = "abc" });
+    var editor = fie.editor.Editor.init(std.testing.allocator, std.testing.io, tmp.dir, &fie.keymap.default);
+    defer editor.deinit();
+    const first = try editor.open("one");
+    const second = try editor.scratch();
+    editor.focusFirst();
+    var app = try App.init(&editor);
+    defer app.deinit();
+    for ("*vlgn") |key| try press(&app, .char(key));
+    try std.testing.expectEqual(second, editor.focused.?);
+    try std.testing.expectEqual(fie.view.Mode.normal, editor.view(second).mode);
+    try press(&app, .char('i'));
+    for ("gngpga") |key| try press(&app, .char(key));
+    try press(&app, .{ .code = .escape });
+    try std.testing.expectEqual(6, editor.view(second).buffer.document.len());
+    for ("ga") |key| try press(&app, .char(key));
+    try std.testing.expectEqual(first, editor.focused.?);
+    try std.testing.expectEqual(fie.view.Mode.select, editor.view(first).mode);
+    try std.testing.expectEqual(2, editor.view(first).selectionSet().items.items[0].head);
+    try std.testing.expect(app.message == null);
+    _ = try app.execute("b#");
+    _ = try app.execute("bc! #");
+    try std.testing.expectError(error.NoAlternate, press(&app, .ctrlChar('6')));
 }
 
 test "number and alternate close protect hidden edits and preserve the active view and viewport" {
