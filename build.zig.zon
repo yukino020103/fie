@@ -39,6 +39,10 @@
         .tree_sitter = .{
             .path = "vendor/zig-tree-sitter",
         },
+        .zlob = .{
+            .url = "git+https://github.com/dmtrKovalenko/zlob.git#dc8b987eaa783346d03ef36dbac7ea6dcbc4baca",
+            .hash = "zlob-1.8.4-zzE2lRFcDAAtgoAXu4fC2jPDKhJ4wElWcg0faeYvZeya",
+        },
     },
     .paths = .{
         "build.zig",

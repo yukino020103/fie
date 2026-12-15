@@ -17,9 +17,10 @@ them, keeps an undo history, and opens and saves the document's file. A
 selection set in a buffer. `layout` wraps text into visual rows, and a
 `Viewport` shows a window of those rows around a view's primary cursor.
 `Registers` hold yanked text that views paste.
-`Languages` choose a file's grammar by its extension. An `Editor` owns
-named and scratch buffers, their views, the registers and the languages,
-and sends keys to the focused view.
+`Languages` choose a file's grammar by its extension. `discovery` lists
+the visible files in a workspace. An `Editor` owns named and scratch
+buffers, their views, the registers and the languages, and sends keys to
+the focused view.
 
 ## Run fie
 
@@ -298,6 +299,33 @@ per visited chunk.
   bottom row. A full cycle counts the matches so even very large counts
   need at most one more pass per selection. With no match, the selections
   stay unchanged.
+
+## Workspace file discovery
+
+[`discovery.Walk`](src/discovery.zig) streams owned batches of paths
+relative to the walk root on a worker thread. Call `take()` from the UI
+thread; it returns a batch, `pending`, or `done`. Release each batch with
+`deinit()`. `cancel()` wakes the bounded result queue, stops discovery and
+joins the worker; it also releases unclaimed batches.
+
+`workspaceRoot` returns the nearest ancestor containing `.git` (including
+a linked-worktree `.git` file) or `.jj`. Outside a repository it returns
+the starting directory. The walk respects inherited Git ignore rules,
+`.git/info/exclude`, `core.excludesFile`, `.ignore`, and nested ignore
+files. Hidden entries are omitted. Symlinked directories are never
+followed; symlinks to regular files are listed under their own path.
+
+The worker calls the optional `Notify.wake` from its walk thread. Use it
+to wake an event loop; drain results on the UI thread. Allocator, `Io`, and
+notification context must be thread-safe and outlive the walk.
+
+Discovery uses [zlob](https://github.com/dmtrKovalenko/zlob), pinned in
+`build.zig.zon` to `dc8b987`. It is a deliberate dependency for fast first
+results and full workspace discovery. Local comparisons with Git-backed
+discovery showed lower first-batch latency and total walk time. Keep other
+helpers dependency-free when practical. Debug builds compile zlob as
+ReleaseSafe. Binaries that include zlob must carry its MIT notice, kept in
+[LICENSES/zlob.txt](LICENSES/zlob.txt).
 
 ## Fuzzy matching
 

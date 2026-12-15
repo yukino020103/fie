@@ -86,10 +86,20 @@ pub fn build(b: *std.Build) void {
     const vaxis = b.dependency("vaxis", .{ .target = target, .optimize = optimize });
     exe.root_module.addImport("vaxis", vaxis.module("vaxis"));
 
-    // Compiling the highlight query dominates startup with a Debug runtime.
+    // Keep file walking and highlight query compilation optimized in Debug.
+    const dependency_mode = if (optimize == .debug) .safe else optimize;
+    const zlob = b.dependency("zlob", .{ .target = target, .optimize = dependency_mode });
+    // The pinned build sets optimize on its artifacts but leaves the Zig
+    // modules to inherit their importer's mode, including the scanner's
+    // dirent helpers. Set every module the walk reaches.
+    for (zlob.module("zlob").getGraph().modules) |zlob_module| {
+        zlob_module.optimize = dependency_mode;
+    }
+    mod.addImport("zlob", zlob.module("zlob"));
+
     const tree_sitter = b.dependency("tree_sitter", .{
         .target = target,
-        .optimize = if (optimize == .debug) .safe else optimize,
+        .optimize = dependency_mode,
     });
     mod.addImport("tree-sitter", tree_sitter.module("tree_sitter"));
 
