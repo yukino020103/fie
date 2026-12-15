@@ -38,25 +38,45 @@ pub const Overlay = struct {
 
 pub const LineNumbers = enum { none, absolute, relative, hybrid };
 
-/// The document and decorations to draw, independent of screen placement.
-/// The cursor also supplies the position shown in the full-screen status.
+/// Borrowed for one draw. The destination window and anchor determine
+/// which rows to lay out and which byte range to query for highlights.
 pub const Display = struct {
-    view: *const View,
-    selections: *const fie.selection.Selections,
-    pattern: ?*const fie.search.Literal,
-    cursor: usize,
-    line: usize,
+    document: *const fie.document.Document,
+    tab_width: u8 = fie.width.default_tab_width,
+    syntax: ?struct {
+        tree: *fie.syntax.Syntax,
+        gpa: Allocator,
+    } = null,
+    interaction: ?Interaction = null,
 
-    pub fn init(view: *const View, overlay: Overlay) Display {
-        const doc = &view.buffer.document;
+    const Interaction = struct {
+        selections: *const fie.selection.Selections,
+        pattern: ?*const fie.search.Literal,
+        cursor: usize,
+        line: usize,
+        underline: bool,
+    };
+
+    pub fn fromDocument(doc: *const fie.document.Document) Display {
+        return .{ .document = doc };
+    }
+
+    pub fn fromView(view: *const View, overlay: Overlay) Display {
+        const buffer = view.buffer;
+        const doc = &buffer.document;
         const set = overlay.selections(view);
         const cursor = set.items.items[set.primary].cursor(doc);
         return .{
-            .view = view,
-            .selections = set,
-            .pattern = overlay.pattern(view),
-            .cursor = cursor,
-            .line = (doc.offsetToPoint(cursor) catch unreachable).row,
+            .document = doc,
+            .tab_width = buffer.tab_width,
+            .syntax = if (buffer.syntax) |*tree| .{ .tree = tree, .gpa = buffer.gpa } else null,
+            .interaction = .{
+                .selections = set,
+                .pattern = overlay.pattern(view),
+                .cursor = cursor,
+                .line = (doc.offsetToPoint(cursor) catch unreachable).row,
+                .underline = view.mode != .select and set.items.items.len == 1,
+            },
         };
     }
 };
@@ -70,7 +90,7 @@ pub const Renderer = struct {
         return .{ .styles = Theme.init(source, depth) };
     }
 
-    /// Buffer.highlights grows the reusable span list with the buffer allocator.
+    /// Syntax queries grow the reusable span list with the buffer allocator.
     pub fn deinit(self: *Renderer, gpa: Allocator) void {
         self.spans.deinit(gpa);
     }
@@ -83,21 +103,21 @@ pub const Renderer = struct {
         return std.fmt.allocPrint(frame, "[{d}] {s}", .{ number, file.path });
     }
 
-    /// The gutter depends on the destination buffer's line count. A switch
+    /// The gutter depends on the destination document's line count. A switch
     /// can change the available width even without a terminal resize.
     pub const Area = struct {
         width: usize,
         height: usize,
         gutter: bool,
 
-        fn gutterWidth(self: Area, buffer: *const fie.buffer.Buffer) usize {
+        fn gutterWidth(self: Area, doc: *const fie.document.Document) usize {
             if (!self.gutter) return 0;
-            const columns = @max(3, std.fmt.count("{d}", .{buffer.document.lineCount()})) + 1;
+            const columns = @max(3, std.fmt.count("{d}", .{doc.lineCount()})) + 1;
             return if (self.width > columns) columns else 0;
         }
 
         pub fn fit(self: Area, viewport: *Viewport) void {
-            viewport.width = self.width - self.gutterWidth(viewport.buffer);
+            viewport.width = self.width - self.gutterWidth(&viewport.buffer.document);
             viewport.height = self.height;
         }
     };
@@ -117,13 +137,14 @@ pub const Renderer = struct {
     pub fn draw(self: *Renderer, frame: Allocator, root: vaxis.Window, view: *const View, viewport: *const Viewport, path: []const u8, message: ?Message, overlay: Overlay) !void {
         const screen = root.screen;
         if (screen.height == 0 or screen.width == 0) return;
-        const display = Display.init(view, overlay);
+        const display = Display.fromView(view, overlay);
         const body = root.child(.{ .height = @intCast(viewport.height) });
         // Input and cursor reveal already fitted the main viewport.
         try self.paint(frame, body, display, viewport.buffer.anchor(viewport.anchor), body.width - viewport.width);
         if (screen.height >= 2) {
             const status = screenRow(screen, viewport.height);
-            try drawStatus(frame, status, view, path, display.cursor, display.line, display.selections.items.items.len, &self.styles);
+            const interaction = display.interaction.?;
+            try drawStatus(frame, status, view, path, interaction.cursor, interaction.line, interaction.selections.items.items.len, &self.styles);
         }
         self.drawBottom(screen, message, overlay.prompt);
     }
@@ -134,17 +155,15 @@ pub const Renderer = struct {
     pub fn drawDocument(self: *Renderer, frame: Allocator, window: vaxis.Window, display: Display, anchor: usize) !void {
         const region = clipped(window) orelse return;
         const bounds: Area = .{ .width = region.width, .height = region.height, .gutter = self.numbers != .none };
-        try self.paint(frame, region, display, anchor, bounds.gutterWidth(display.view.buffer));
+        try self.paint(frame, region, display, anchor, bounds.gutterWidth(display.document));
     }
 
     fn paint(self: *Renderer, frame: Allocator, region: vaxis.Window, display: Display, anchor: usize, gutter: usize) !void {
-        const view = display.view;
-        const set = display.selections;
-        const line = display.line;
         const styles = &self.styles;
-        const doc = &view.buffer.document;
-        const underline = view.mode != .select and set.items.items.len == 1;
-        const options: fie.layout.Options = .{ .width = region.width - gutter, .tab_width = view.buffer.tab_width };
+        const doc = display.document;
+        const line = if (display.interaction) |it| it.line else null;
+        const underline = if (display.interaction) |it| it.underline else false;
+        const options: fie.layout.Options = .{ .width = region.width - gutter, .tab_width = display.tab_width };
         // Keep just the visible geometry so one clipped query serves every
         // wrapped row, even when the first row starts inside a capture.
         const storage = try frame.alloc(fie.layout.DocumentRow, region.height);
@@ -153,16 +172,19 @@ pub const Renderer = struct {
         while (count < storage.len) : (count += 1) storage[count] = iterator.next() orelse break;
         const rows = storage[0..count];
         self.spans.clearRetainingCapacity();
-        if (rows.len > 0 and view.buffer.syntax != null) {
-            try view.buffer.highlights(.{
-                .start = rows[0].visual.range.start,
-                .end = rows[rows.len - 1].visual.range.end,
-            }, &self.spans);
-        }
-        var syntax: SyntaxScan = .{ .styles = styles, .spans = self.spans.items };
-        var selections: SelectionScan = .{ .doc = doc, .set = set };
+        var selections: SelectionScan = .{
+            .doc = doc,
+            .set = if (display.interaction) |it| it.selections else null,
+        };
         if (rows.len != 0) {
-            if (display.pattern) |literal| {
+            if (display.syntax) |source| {
+                try source.tree.highlights(source.gpa, doc, .{
+                    .start = rows[0].visual.range.start,
+                    .end = rows[rows.len - 1].visual.range.end,
+                }, &self.spans);
+            }
+            const pattern = if (display.interaction) |it| it.pattern else null;
+            if (pattern) |literal| {
                 // An occurrence can start before the first visible byte or
                 // end beyond the last. Include a visible LF on a final row.
                 const last = rows[rows.len - 1].visual;
@@ -174,6 +196,7 @@ pub const Renderer = struct {
                 }, .forward) catch unreachable;
             }
         }
+        var syntax: SyntaxScan = .{ .styles = styles, .spans = self.spans.items };
         for (0..region.height) |y| {
             const cells = windowRow(region, y);
             @memset(cells, .{ .style = styles.role(.text) });
@@ -181,13 +204,12 @@ pub const Renderer = struct {
             const row = rows[y];
             const focused = row.line == line;
             if (gutter > 0) {
-                const distance = @max(row.line, line) - @min(row.line, line);
-                const number = switch (self.numbers) {
-                    .none => unreachable,
-                    .absolute => row.line + 1,
-                    .relative => distance,
-                    .hybrid => if (focused) row.line + 1 else distance,
-                };
+                // A standalone document has no cursor to count from.
+                const relative = self.numbers == .relative or (self.numbers == .hybrid and !focused);
+                const number = if (relative and line != null)
+                    @max(row.line, line.?) - @min(row.line, line.?)
+                else
+                    row.line + 1;
                 const mark = if (row.visual.continuation) "↪" else try std.fmt.allocPrint(frame, "{d}", .{number});
                 const len = if (row.visual.continuation) 1 else mark.len;
                 const role: fie.theme.Role = if (row.visual.continuation) .wrap_indicator else if (focused) .line_number_active else .line_number;
@@ -282,16 +304,15 @@ pub const Renderer = struct {
 
         if (preview) {
             const id = editor.viewOf(picker.current().?).?;
-            const display = Display.init(editor.view(id), .{});
+            const display = Display.fromView(editor.view(id), .{});
             const region = panel.child(.{ .x_off = list_width + 1, .y_off = 1, .height = height });
             for (1..1 + height) |i| label(windowRow(panel, i)[list_width..], "│", edge);
             const bounds: Area = .{ .width = region.width, .height = height, .gutter = self.numbers != .none };
-            const buffer = display.view.buffer;
             const options: fie.layout.Options = .{
-                .width = bounds.width - bounds.gutterWidth(buffer),
-                .tab_width = buffer.tab_width,
+                .width = bounds.width - bounds.gutterWidth(display.document),
+                .tab_width = display.tab_width,
             };
-            const top = fie.layout.moveRows(&buffer.document, display.cursor, .up, height / 2, options);
+            const top = fie.layout.moveRows(display.document, display.interaction.?.cursor, .up, height / 2, options);
             try self.drawDocument(frame, region, display, top.visual.range.start);
         }
     }
@@ -385,7 +406,7 @@ const SyntaxScan = struct {
 /// Seek once on the first visible row, then advance in document order.
 const SelectionScan = struct {
     doc: *const fie.document.Document,
-    set: *const fie.selection.Selections,
+    set: ?*const fie.selection.Selections,
     index: usize = 0,
     cursor: ?usize = null,
 
@@ -410,7 +431,8 @@ const SelectionScan = struct {
     }
 
     fn selectionAt(self: *SelectionScan, offset: usize) Highlight {
-        const items = self.set.items.items;
+        const set = self.set orelse return .plain;
+        const items = set.items.items;
         var high = items.len;
         // Find the first selection ending after offset, including an empty EOF cursor.
         if (self.index < high and self.cursor == null) {
@@ -423,7 +445,7 @@ const SelectionScan = struct {
         while (self.index < items.len) {
             const sel = items[self.index];
             if (self.cursor == null) self.cursor = sel.cursor(self.doc);
-            if (self.cursor.? == offset) return if (self.index == self.set.primary) .primary else .secondary;
+            if (self.cursor.? == offset) return if (self.index == set.primary) .primary else .secondary;
             const range = sel.range();
             if (offset < range.start) return .plain;
             if (offset < range.end) return .selected;
@@ -738,7 +760,7 @@ test "a nested document region matches full-screen text at the same width withou
     const outer = testWindow(&screen).child(.{ .x_off = 3, .y_off = 2, .width = 21, .height = 7 });
     // Right and bottom clamp at the parent edge, not the screen edge.
     const inner = outer.child(.{ .x_off = 5, .y_off = 1, .width = 30, .height = 12 });
-    try renderer.drawDocument(frame.allocator(), inner, .init(&view, .{}), 0);
+    try renderer.drawDocument(frame.allocator(), inner, .fromView(&view, .{}), 0);
     for (0..screen.height) |y| {
         for (screenRow(&screen, y), 0..) |cell, x| {
             if (x < 8 or x >= 24 or y < 3 or y >= 9) {
@@ -763,6 +785,38 @@ test "a nested document region matches full-screen text at the same width withou
     try std.testing.expectEqualStrings(" ", screenRow(&screen, 8)[8].char.grapheme);
 }
 
+test "standalone document wraps inside its window without cursor or focused line" {
+    const gpa = std.testing.allocator;
+    var doc = try fie.document.Document.init("a\t日b\nnext\noutside", gpa);
+    defer doc.deinit();
+    var frame = std.heap.ArenaAllocator.init(gpa);
+    defer frame.deinit();
+    var renderer = Renderer.init(&fie.theme.night, .rgb);
+    defer renderer.deinit(gpa);
+    var screen = try vaxis.Screen.init(gpa, .{ .cols = 14, .rows = 5, .x_pixel = 0, .y_pixel = 0 });
+    defer screen.deinit(gpa);
+    @memset(screen.buf, .{ .char = .{ .grapheme = "#", .width = 1 } });
+    const window = testWindow(&screen).child(.{ .x_off = 2, .y_off = 1, .width = 10, .height = 3 });
+    try renderer.drawDocument(frame.allocator(), window, .fromDocument(&doc), 0);
+
+    // Six text columns fit the tab and wide glyph, but not the final b.
+    const first = screenRow(&screen, 1)[2..12];
+    try std.testing.expectEqualStrings("a", first[4].char.grapheme);
+    try std.testing.expectEqual(renderer.styles.role(.text), first[4].style);
+    try std.testing.expectEqual(renderer.styles.role(.line_number), first[2].style);
+    try std.testing.expectEqualStrings("日", first[8].char.grapheme);
+    try std.testing.expectEqualStrings("↪", screenRow(&screen, 2)[4].char.grapheme);
+    try std.testing.expectEqualStrings("b", screenRow(&screen, 2)[9].char.grapheme);
+    try std.testing.expectEqualStrings("2", screenRow(&screen, 3)[4].char.grapheme);
+    try std.testing.expectEqualStrings("n", screenRow(&screen, 3)[6].char.grapheme);
+    for (0..screen.height) |y| {
+        for (screenRow(&screen, y), 0..) |cell, x| {
+            if (x < 2 or x >= 12 or y == 0 or y == 4)
+                try std.testing.expectEqualStrings("#", cell.char.grapheme);
+        }
+    }
+}
+
 test "clipped regions reflow at their visible width, keep independent anchors and skip empty windows" {
     const gpa = std.testing.allocator;
     var buf = try fie.buffer.Buffer.init(gpa, "abc日XYZ\nlast", null);
@@ -781,7 +835,7 @@ test "clipped regions reflow at their visible width, keep independent anchors an
     defer screen.deinit(gpa);
     @memset(screen.buf, .{ .char = .{ .grapheme = "#", .width = 1 } });
     const parent = testWindow(&screen).child(.{ .x_off = 2, .y_off = 2, .width = 8, .height = 3 });
-    const display = Display.init(&view, .{});
+    const display = Display.fromView(&view, .{});
     const left = parent.child(.{ .x_off = -2, .y_off = -1, .width = 6, .height = 3 });
     try renderer.drawDocument(frame.allocator(), left, display, 0);
     const right = parent.child(.{ .x_off = 4, .width = 4, .height = 2 });
