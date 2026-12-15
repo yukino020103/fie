@@ -276,6 +276,33 @@ per visited chunk.
   need at most one more pass per selection. With no match, the selections
   stay unchanged.
 
+## Fuzzy matching
+
+[`fuzzy.Matcher`](src/fuzzy.zig) ranks candidate strings independently
+of [literal document search](#literal-search). It doesn't open files or
+change selections. Compile a query with `setQuery`, call `score` for each
+candidate, then call `positions` for the results that need highlighting.
+
+- **Match in order.** A query matches a subsequence of Unicode scalars.
+  ASCII letters ignore case unless `case_sensitive` is set. Other scalars
+  match exactly, without normalization. Invalid UTF-8 is rejected. An empty
+  query scores zero for every valid candidate; a miss returns `null`.
+- **Higher scores rank first.** Consecutive matches, exact case, path and
+  word starts, and lowercase-to-uppercase transitions earn bonuses. Opening
+  a gap costs more than extending it. `prefer_basename` rewards matches
+  after the last `/` or `\`. On equal scores within a candidate prefer the
+  earliest end, then closer preceding matches. Candidate ordering on ties
+  is up to the caller.
+- **Offsets refer to the original UTF-8.** `positions` returns the same
+  score and fills one byte offset per query scalar. Provide `queryLen()`
+  slots or more. The matcher reuses working storage and borrows candidates
+  only for the duration of each call.
+- **Bounded scoring.** Reject misses in a linear pass. When query scalars
+  times candidate bytes is at most 65,536, use optimal dynamic programming
+  with one rolling row; only `positions` needs a traceback table (at most
+  128 KiB). Above that budget, score the earliest greedy alignment in
+  linear time instead. This can change ranking, not whether an item matches.
+
 ## Current highlight ids
 
 The ids and tests live in [src/highlight.zig](src/highlight.zig).
