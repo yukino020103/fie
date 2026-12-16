@@ -1,6 +1,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Buffer = @import("buffer.zig").Buffer;
+const file = @import("file.zig");
 const Key = @import("key.zig").Key;
 const Context = @import("action.zig").Context;
 const EditorAction = @import("action.zig").EditorAction;
@@ -94,13 +95,19 @@ pub const Editor = struct {
         self.* = undefined;
     }
 
+    /// Look up an identity returned by `file.identify` without filesystem
+    /// access, creating a buffer or changing focus.
+    pub fn findFile(self: *const Editor, identity: []const u8) ?BufferId {
+        return self.files.get(identity);
+    }
+
     /// The view of the file at `path`, which becomes the focused view. A
     /// file not open yet gets a buffer in its language, as its extension
     /// says, and a view with a cursor at its start; a missing file opens
     /// empty, and saving creates it. When opening fails, nothing is opened.
     pub fn open(self: *Editor, path: []const u8) !ViewId {
-        const absolute = try self.identify(path);
-        if (self.files.get(absolute)) |buffer_id| {
+        const absolute = try file.identify(self.gpa, self.io, self.dir, path);
+        if (self.findFile(absolute)) |buffer_id| {
             self.gpa.free(absolute);
             const id = self.viewOf(buffer_id) orelse unreachable;
             self.focus(id);
@@ -237,9 +244,9 @@ pub const Editor = struct {
         const buffer = self.view(id).buffer;
         if (buffer.location != null) return error.AlreadyNamed;
         if (path.len == 0 or std.mem.indexOfScalar(u8, path, 0) != null) return error.BadPathName;
-        const absolute = try self.identify(path);
+        const absolute = try file.identify(self.gpa, self.io, self.dir, path);
         errdefer self.gpa.free(absolute);
-        if (self.files.contains(absolute)) return error.FileAlreadyOpen;
+        if (self.findFile(absolute) != null) return error.FileAlreadyOpen;
         try self.files.ensureUnusedCapacity(self.gpa, 1);
         try buffer.saveNew(self.io, self.dir, path, try self.languages.grammarFor(path));
         self.files.putAssumeCapacityNoClobber(absolute, self.bufferId(id));
@@ -313,30 +320,6 @@ pub const Editor = struct {
                 try self.view(id).perform(act, binding.count, binding.register, context);
             },
         }
-    }
-
-    /// The absolute path the editor knows the file at `path` by.
-    fn identify(self: *Editor, path: []const u8) ![]u8 {
-        const real = self.dir.realPathFileAlloc(self.io, path, self.gpa) catch |err| switch (err) {
-            error.FileNotFound => {
-                // A new file under a symlinked directory must have the same
-                // identity before creation as it will have afterwards.
-                const parent = std.fs.path.dirname(path) orelse ".";
-                const base = self.dir.realPathFileAlloc(self.io, parent, self.gpa) catch |parent_err| switch (parent_err) {
-                    error.FileNotFound => {
-                        const cwd = try self.dir.realPathFileAlloc(self.io, ".", self.gpa);
-                        defer self.gpa.free(cwd);
-                        return std.fs.path.resolveAlloc(self.gpa, &.{ cwd, path });
-                    },
-                    else => |e| return e,
-                };
-                defer self.gpa.free(base);
-                return std.fs.path.resolveAlloc(self.gpa, &.{ base, std.fs.path.basename(path) });
-            },
-            else => |e| return e,
-        };
-        defer self.gpa.free(real);
-        return self.gpa.dupe(u8, real);
     }
 };
 
@@ -669,6 +652,36 @@ test "save all stops at the failed write, keeping the saved prefix and dirty rem
     const bytes = try tmp.dir.readFileAlloc(std.testing.io, "first", gpa, .unlimited);
     defer gpa.free(bytes);
     try std.testing.expectEqualStrings("x\n", bytes);
+}
+
+test "findFile finds unsaved edits through a symlink without opening or focusing" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "notes.txt", .data = "abc" });
+    try tmp.dir.symLink(io, "notes.txt", "alias.txt", .{});
+    var editor: Editor = .init(gpa, io, tmp.dir, &keymap.default);
+    defer editor.deinit();
+    const notes = try editor.open("notes.txt");
+    try press(&editor, "d");
+    const current = try editor.scratch();
+
+    const alias = try file.identify(gpa, io, tmp.dir, "./alias.txt");
+    defer gpa.free(alias);
+    const found = editor.findFile(alias).?;
+    try std.testing.expectEqual(editor.bufferId(notes), found);
+    try expectText(editor.buffers.get(found).?, "bc");
+    const unknown = try file.identify(gpa, io, tmp.dir, "other.txt");
+    defer gpa.free(unknown);
+    try std.testing.expectEqual(null, editor.findFile(unknown));
+    try std.testing.expectEqual(2, editor.buffers.count());
+    try std.testing.expectEqual(2, editor.views.count());
+    try std.testing.expectEqual(current, editor.focused.?);
+    try std.testing.expectEqual(notes, editor.previous.?);
+
+    try editor.close(notes, true);
+    try std.testing.expectEqual(null, editor.findFile(alias));
 }
 
 test "Editor opens each file once, in its language" {

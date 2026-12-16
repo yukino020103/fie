@@ -1,6 +1,30 @@
 const std = @import("std");
 const Document = @import("document.zig").Document;
 
+/// Return the absolute path used to identify a file, following symlinks.
+/// For a missing file, resolve its parent if possible, otherwise use the
+/// absolute path relative to `dir`. The caller frees the result with `gpa`.
+pub fn identify(gpa: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, path: []const u8) ![]u8 {
+    const real = dir.realPathFileAlloc(io, path, gpa) catch |err| switch (err) {
+        error.FileNotFound => {
+            const parent = std.fs.path.dirname(path) orelse ".";
+            const base = dir.realPathFileAlloc(io, parent, gpa) catch |parent_err| switch (parent_err) {
+                error.FileNotFound => {
+                    const cwd = try dir.realPathFileAlloc(io, ".", gpa);
+                    defer gpa.free(cwd);
+                    return std.fs.path.resolveAlloc(gpa, &.{ cwd, path });
+                },
+                else => |e| return e,
+            };
+            defer gpa.free(base);
+            return std.fs.path.resolveAlloc(gpa, &.{ base, std.fs.path.basename(path) });
+        },
+        else => |e| return e,
+    };
+    defer gpa.free(real);
+    return gpa.dupe(u8, real);
+}
+
 /// How a file ends its lines. A document always holds LF: a `crlf` file
 /// has the CR of every CRLF dropped when read and put back when written.
 pub const LineEnding = enum { lf, crlf };
@@ -45,6 +69,26 @@ pub fn write(doc: *const Document, ending: LineEnding, writer: *std.Io.Writer) s
         };
         try writer.writeAll(rest);
     }
+}
+
+test "identify agrees before and after creation through a symlinked parent" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const missing_parent = try identify(gpa, io, tmp.dir, "src/new.txt");
+    defer gpa.free(missing_parent);
+    try tmp.dir.createDir(io, "src", .default_dir);
+    try tmp.dir.symLink(io, "src", "alias", .{ .is_directory = true });
+    const missing_file = try identify(gpa, io, tmp.dir, "alias/new.txt");
+    defer gpa.free(missing_file);
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/new.txt", .data = "text" });
+    const existing = try identify(gpa, io, tmp.dir, "./src/new.txt");
+    defer gpa.free(existing);
+    try std.testing.expect(std.fs.path.isAbsolute(existing));
+    try std.testing.expectEqualStrings(existing, missing_parent);
+    try std.testing.expectEqualStrings(existing, missing_file);
 }
 
 test "detect calls a file CRLF only when every line break is" {
