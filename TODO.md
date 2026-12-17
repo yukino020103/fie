@@ -5,17 +5,17 @@ Proposed order, highest priority first. Items marked **Measure**, **Verify** or
 
 ## 1. Protect files from unintended writes
 
-- [ ] Detect external changes before `:w`, `:wq`, `:wa` and `:wqa`, even for
+- [x] Detect external changes before `:w`, `:wq`, `:wa` and `:wqa`, even for
   a clean buffer written explicitly. Cover deletion, replacement and a file
   created by someone else after fie opened a missing path. Keep local edits
   on conflict. [Save](src/buffer.zig) · [Save all](src/editor.zig)
-- [ ] Prevent a retargeted symlink or changed parent directory from redirecting
+- [x] Prevent a retargeted symlink or changed parent directory from redirecting
   a write. Keep the [file identity](src/file.zig) used for lookup and saving
   consistent, including when another buffer already owns the new target.
-- [ ] Reject non-regular files on [open and save](src/buffer.zig). Cover FIFOs,
+- [x] Reject non-regular files on [open and save](src/buffer.zig). Cover FIFOs,
   devices, sockets and symlinks to them. **Verify** that replacing a preview
   candidate with a FIFO cannot hang [picker shutdown](src/preview.zig).
-- [ ] Give users a way to recover from a write conflict or unusable destination:
+- [x] Give users a way to recover from a write conflict or unusable destination:
   reload explicitly or save a copy elsewhere. Cover dangling symlinks and
   missing parent directories. [Buffer commands](docs/usage.md#buffer-commands)
 
@@ -43,7 +43,7 @@ Proposed order, highest priority first. Items marked **Measure**, **Verify** or
 - [ ] **Decide** which metadata to preserve or warn about on replacement:
   ownership, hard links, special permission bits, ACLs and extended attributes.
   [File handling](docs/buffers.md#file-handling)
-- [ ] Keep every replayable history state within Tree-sitter's offset limit
+- [x] Keep every replayable history state within Tree-sitter's offset limit
   when [naming a scratch buffer](src/buffer.zig). Cover undo and redo through
   oversized intermediate states without hitting `catch unreachable`.
 

@@ -66,10 +66,12 @@ or ranks on prompt changes and new batches.
 
 - Open files show the live buffer near its cursor, including unsaved
   edits. Other files [preview](../src/preview.zig) from the beginning, up to
-  64 KiB. Text appears first; after a selection has stayed put for 150 ms,
-  syntax parsing runs in the background for [known languages](syntax.md#languages).
-  Highlighting of a truncated file can be approximate. Binary, unreadable
-  and truncated files are marked in the preview.
+  64 KiB, opening without blocking under the same
+  [file handling rule](buffers.md#file-handling). Text appears first; after
+  a selection has stayed put for 150 ms, syntax parsing runs in the
+  background for [known languages](syntax.md#languages). Highlighting of a
+  truncated file can be approximate. Binary, unreadable and truncated files
+  are marked in the preview.
 - The picker keeps up to 16 recent documents. Reselecting a file checks
   its modification time and size. External changes that preserve both can
   go unnoticed. Resizing rewraps the preview without reloading it. Narrow

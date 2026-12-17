@@ -16,7 +16,8 @@ pub const Command = union(enum) {
     previous,
     focus: Target,
     close: struct { target: Target, force: bool },
-    write: struct { path: ?[]const u8, quit: bool },
+    reload,
+    write: struct { path: ?[]const u8, quit: bool, force: bool },
     write_all: struct { quit: bool },
     quit: struct { force: bool },
 };
@@ -28,10 +29,19 @@ pub fn parse(text: []const u8) !Command {
     const name = text[0..split];
     const arg = std.mem.trimStart(u8, text[split..], " \t");
     const is = std.mem.eql;
-    if (is(u8, name, "e") or is(u8, name, "w") or is(u8, name, "wq")) {
-        if (std.mem.findAny(u8, arg, "\x00\r\n") != null) return error.BadPathName;
-        if (name[0] == 'e') return if (arg.len == 0) error.MissingFilename else .{ .open = arg };
-        return .{ .write = .{ .path = if (arg.len == 0) null else arg, .quit = name.len == 2 } };
+    if (is(u8, name, "e") or is(u8, name, "w") or is(u8, name, "wq") or
+        is(u8, name, "w!") or is(u8, name, "wq!"))
+    {
+        const force = name[name.len - 1] == '!';
+        if (force) {
+            if (arg.len != 0) return error.UnexpectedArgument;
+        } else if (std.mem.findAny(u8, arg, "\x00\r\n") != null) return error.BadPathName;
+        if (is(u8, name, "e")) return if (arg.len == 0) error.MissingFilename else .{ .open = arg };
+        return .{ .write = .{
+            .path = if (force or arg.len == 0) null else arg,
+            .quit = is(u8, name, "wq") or is(u8, name, "wq!"),
+            .force = force,
+        } };
     }
     if (is(u8, name, "b")) return .{ .focus = try target(arg) };
     if (is(u8, name, "bc") or is(u8, name, "bc!")) return .{ .close = .{
@@ -52,6 +62,8 @@ pub fn parse(text: []const u8) !Command {
         .{ .close = .{ .target = .alternate, .force = name.len == 4 } }
     else if (is(u8, name, "wa") or is(u8, name, "wqa"))
         .{ .write_all = .{ .quit = name.len == 3 } }
+    else if (is(u8, name, "reload") or is(u8, name, "rl"))
+        .reload
     else if (is(u8, name, "q") or is(u8, name, "q!"))
         .{ .quit = .{ .force = name.len == 2 } }
     else
@@ -83,4 +95,18 @@ test "a filename is one literal argument; ids and no-argument commands are stric
     }
     try std.testing.expectEqual((try parse("bc #")).close, (try parse("bc#")).close);
     try std.testing.expectEqual((try parse("bc! #")).close, (try parse("bc!#")).close);
+    const plain = (try parse("w")).write;
+    try std.testing.expect(plain.path == null and !plain.quit and !plain.force);
+    const quit = (try parse("wq")).write;
+    try std.testing.expect(quit.path == null and quit.quit and !quit.force);
+    const forced = (try parse("w!")).write;
+    try std.testing.expect(forced.path == null and !forced.quit and forced.force);
+    const forced_quit = (try parse("wq!")).write;
+    try std.testing.expect(forced_quit.path == null and forced_quit.quit and forced_quit.force);
+    try std.testing.expectError(error.UnexpectedArgument, parse("w! other"));
+    try std.testing.expectError(error.UnexpectedArgument, parse("wq! other"));
+    try std.testing.expectEqual(Command.reload, try parse("reload"));
+    try std.testing.expectEqual(Command.reload, try parse("rl"));
+    try std.testing.expectError(error.UnexpectedArgument, parse("rl x"));
+    try std.testing.expectError(error.UnexpectedArgument, parse("reload x"));
 }

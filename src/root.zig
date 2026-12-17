@@ -1,6 +1,7 @@
 pub const rope = @import("rope.zig");
 pub const document = @import("document.zig");
 pub const search = @import("search.zig");
+pub const diff = @import("diff.zig");
 pub const fuzzy = @import("fuzzy.zig");
 pub const highlight = @import("highlight.zig");
 pub const theme = @import("theme.zig");
@@ -30,6 +31,7 @@ test {
     _ = rope;
     _ = document;
     _ = search;
+    _ = diff;
     _ = fuzzy;
     _ = highlight;
     _ = theme;

@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const Document = @import("document.zig").Document;
 
 /// Return the absolute path used to identify a file, following symlinks.
@@ -23,6 +24,32 @@ pub fn identify(gpa: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, path: []con
     };
     defer gpa.free(real);
     return gpa.dupe(u8, real);
+}
+
+pub const Opened = struct { file: std.Io.File, stat: std.Io.File.Stat };
+
+/// Open `path` in `dir` for reading without blocking, following symlinks; fail
+/// with `error.NotRegularFile` unless it is a regular file. The caller closes
+/// `file`.
+pub fn openRegular(io: std.Io, dir: std.Io.Dir, path: []const u8) !Opened {
+    const opened = if (builtin.os.tag == .windows)
+        try dir.openFile(io, path, .{})
+    else blk: {
+        const fd = std.posix.openat(dir.handle, path, .{
+            .ACCMODE = .RDONLY,
+            .NONBLOCK = true,
+            .NOCTTY = true,
+            .CLOEXEC = true,
+        }, 0) catch |err| switch (err) {
+            error.NoDevice => return error.NotRegularFile,
+            else => |e| return e,
+        };
+        break :blk std.Io.File{ .handle = fd, .flags = .{ .nonblocking = false } };
+    };
+    errdefer opened.close(io);
+    const stat = try opened.stat(io);
+    if (stat.kind != .file) return error.NotRegularFile;
+    return .{ .file = opened, .stat = stat };
 }
 
 /// How a file ends its lines. A document always holds LF: a `crlf` file
@@ -105,6 +132,52 @@ test "detect calls a file CRLF only when every line break is" {
 test "stripCr drops only the CR of each CRLF" {
     var bytes = "a\r\nb\rc\r\n\r\r\n".*;
     try std.testing.expectEqualStrings("a\nb\rc\n\r\n", stripCr(&bytes));
+}
+
+test "openRegular opens only regular files" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "file.txt", .data = "text" });
+    const opened = try openRegular(io, tmp.dir, "file.txt");
+    defer opened.file.close(io);
+    try std.testing.expectEqual(std.Io.File.Kind.file, opened.stat.kind);
+
+    const rc = std.os.linux.mknodat(tmp.dir.handle, "fifo", std.os.linux.S.IFIFO | 0o600, 0);
+    try std.testing.expectEqual(std.posix.E.SUCCESS, std.posix.errno(rc));
+
+    // Release a reader that blocks on the FIFO, recording that the guard
+    // was needed; a non-blocking open finishes long before the wait ends.
+    const Watchdog = struct {
+        fn run(io_: std.Io, dir: std.Io.Dir, path: []const u8, done: *std.atomic.Value(bool), fired: *std.atomic.Value(bool)) void {
+            for (0..500) |_| {
+                if (done.load(.acquire)) return;
+                std.Io.sleep(io_, .fromMilliseconds(10), .awake) catch {};
+            }
+            if (done.load(.acquire)) return;
+            fired.store(true, .release);
+            while (!done.load(.acquire)) {
+                const fd = std.posix.openat(dir.handle, path, .{ .ACCMODE = .WRONLY, .NONBLOCK = true, .CLOEXEC = true }, 0) catch {
+                    std.Io.sleep(io_, .fromMilliseconds(10), .awake) catch {};
+                    continue;
+                };
+                var probe: std.Io.File = .{ .handle = fd, .flags = .{ .nonblocking = false } };
+                probe.close(io_);
+                return;
+            }
+        }
+    };
+    var done = std.atomic.Value(bool).init(false);
+    var fired = std.atomic.Value(bool).init(false);
+    const watchdog = try std.Thread.spawn(.{}, Watchdog.run, .{ io, tmp.dir, "fifo", &done, &fired });
+    const opened_fifo = openRegular(io, tmp.dir, "fifo");
+    done.store(true, .release);
+    watchdog.join();
+    if (opened_fifo) |fifo| fifo.file.close(io) else |_| {}
+    try std.testing.expect(!fired.load(.acquire));
+    try std.testing.expectError(error.NotRegularFile, opened_fifo);
 }
 
 test "write puts back line endings" {

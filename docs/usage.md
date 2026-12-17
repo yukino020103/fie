@@ -145,8 +145,15 @@ See [search implementation](architecture.md#literal-search) for the algorithm.
 - `[scratch N]` is an unnamed buffer. Use `:w notes.tex` or
   `:wq notes.tex` to give it a new file. Without a path, either command
   stays in the prompt with a space ready for the filename. Spaces within
-  the path are literal; don't quote it. Once named, use `:w` or `:wq`
-  without a path. A different name is not supported for a named buffer.
+  the path are literal; don't quote it. With a path, `:w path` and
+  `:wq path` also work on a named buffer: the buffer moves to the new
+  file and the old file is left as it was. The destination is never
+  replaced: an existing file, directory or symlink (including a dangling
+  one) is refused, as is a path open in another buffer, and missing
+  parent directories are not created. Saving under a new name is the way
+  out when the buffer's file can't be written, such as after a conflict,
+  a path that now leads elsewhere, a dangling symlink or a missing
+  directory.
 
 [Commands](../src/command.zig) act on the current buffer unless given a
 target. With several buffers, `[N]` before a filename is its stable buffer
@@ -170,8 +177,15 @@ buffers makes the starting buffer the alternate, not the last one skipped.
 | `:bc`, `:bc 3`, `:bc #` | Close the current, numbered or previous buffer. `:bc#` also works. Refuse unsaved changes. |
 | `:bc!`, `:bc! 3`, `:bc! #` | Discard changes in the targeted buffer only. |
 | `:w`, `:wa` | Write the current buffer, or all modified buffers. |
+| `:w!` | Overwrite the current buffer's file despite an external change; read-only files are still refused, and so is a path that now leads to another file. Takes no path. |
+| `:reload`, `:rl` | Reload the current buffer's file; undoable with `u`, so it works on unsaved changes; refuses a deleted file, a path that now leads elsewhere and a non-regular file. |
 | `:q`, `:q!` | Quit if every buffer is clean, or discard **all** unsaved changes. |
 | `:wq`, `:wqa` | Write the current buffer or all modified buffers, then quit only if all are clean. |
+| `:wq!` | Like `:w!`, then quit only if all buffers are clean. Takes no path. |
+
+`:w`, `:wq`, `:wa` and `:wqa` refuse a file changed on disk since fie read or
+wrote it, keeping the buffer's edits; use `:reload` to take the disk version;
+see [File handling](buffers.md#file-handling).
 
 Closing a hidden buffer leaves focus alone. Closing the final buffer exits.
 Each view retains its own selections, mode, history in its buffer, and

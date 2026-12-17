@@ -28,8 +28,10 @@ The implementation and tests live together in
 - **A buffer with a language stays under 4 GiB.** `edit` fails with
   `DocumentTooLarge` before editing when the text it would add at every
   selection could grow the document past Tree-sitter's 32-bit offsets, so
-  the tree never falls behind the document. A buffer without a language
-  has no such limit, and no highlights.
+  the tree never falls behind the document. `saveAs` with a language fails
+  the same way before writing when the document or any state its undo
+  history can replay is that long. A buffer without a language has no
+  such limit, and no highlights.
 - **One allocator.** A `Buffer` keeps the allocator it was given and uses
   it for the document, selection sets, anchors, transaction and history.
 
@@ -74,7 +76,9 @@ Line endings live in [src/file.zig](../src/file.zig); opening and saving in
 [src/buffer.zig](../src/buffer.zig).
 
 - **`Buffer.open` reads a whole file.** The file must be valid UTF-8, or
-  opening fails with `InvalidUtf8` and no buffer is made. A missing file
+  opening fails with `InvalidUtf8` and no buffer is made. The path must be
+  a regular file: FIFOs, devices, sockets, directories and symlinks to them
+  fail with `NotRegularFile` without blocking on them. A missing file
   gives an empty buffer that `save` creates. The buffer borrows the
   directory handle it was opened in, which must stay open while it can
   save. `Buffer.init` makes a buffer with no file.
@@ -86,15 +90,56 @@ Line endings live in [src/file.zig](../src/file.zig); opening and saving in
 - **Saving adds a missing final line break.** As in Helix, non-empty text
   that doesn't end with LF first gets one, as an edit that every selection
   set and the syntax tree follow; the file then gets it in its line ending.
-- **Naming a scratch buffer never overwrites a path.** The first write
-  refuses open paths, existing files, directories and symlinks, including
-  dangling ones. It installs the temporary file atomically without
-  replacement. Only success attaches the path and its language, preserving
-  the buffer's identity, selections, scroll anchors and undo history.
-  A failed write leaves it unnamed; as with an ordinary save, a final LF
-  already added to the document remains undoable.
+- **Saving refuses a file changed since fie read or wrote it.** `open`,
+  `save` and `saveAs` record the inode, size and modification time of the
+  file they read or wrote (none when `open` finds the path missing). `save`
+  in `.check` mode compares the path's current fingerprint before adding a
+  final LF or writing anything. A file changed in place, replaced, deleted,
+  or created at a path that was missing fails with `FileChanged`, and the
+  buffer keeps its edits. When the path was missing, the file is installed
+  without replacement, so one created during the save fails the same way,
+  after any final LF was added. `.overwrite` skips both, but not the
+  identity check below. A file with the same size and modification time
+  goes unnoticed when it keeps its inode, as when written in place, or
+  gets it back, as when deleted and created again; coarse timestamps and
+  tools that restore modification times, such as `cp -p` and `tar`, make
+  this likelier. Replacing an existing file leaves a window between the
+  check and the rename.
+- **Saving refuses a path that now leads to another file.** A buffer keeps
+  the identity it was opened or named by (see
+  [A file is opened once](architecture.md#editor)). Before checking the
+  fingerprint or writing anything, `save` resolves its path again and
+  fails with `PathRedirected` in either mode when it now leads to another
+  file, as with a retargeted symlink. For a missing file it also compares
+  the parent directory's inode with the one recorded, so replacing the
+  parent at the same path also fails with `PathRedirected` even though the
+  resolved path is unchanged; only the inode is compared, so sibling
+  entries created or removed in the parent don't matter. So a write doesn't
+  land in another file, including one another buffer has open, unless the
+  path changes between this check and installing. In either mode, `save`
+  also refuses a path that is now not a regular file with `NotRegularFile`,
+  so a FIFO or device is never replaced.
+- **Saving under a new name never overwrites a path.** `saveAs` writes a
+  buffer to a new path, whether it is a scratch buffer or one that
+  already has a file. It refuses paths open in any buffer, existing
+  files, directories and symlinks, including dangling ones, and never
+  creates missing parent directories. It installs the temporary file
+  atomically without replacement. On success the buffer moves to the new
+  path, identity, fingerprint and the new name's language, keeping its
+  number, line ending, selections, scroll anchors and undo history; its
+  old file is left untouched. A failed write leaves the buffer where it
+  was; as with an ordinary save, a final LF already added to the document
+  remains undoable.
 - **Saving refuses read-only files**, including through a symlink. The
   buffer keeps its unsaved edits.
+- **`reload` reads the file again through the same checks as save.**
+  It checks identity and that the path is a regular file, reads the file
+  and requires UTF-8, and replaces only the lines that differ as one undo
+  step with no author, so positions on unchanged lines stay, shifted only
+  by length changes before them, and undo brings back the replaced text.
+  Above 10,000 changed lines it replaces one span from the first to the
+  last change instead. It records the new fingerprint and line ending and
+  marks the text saved; a missing file is refused.
 - **Saving replaces the file whole.** The text goes to a temporary file in
   the same directory, which then replaces the file, so a failed save leaves
   the file as it was and the buffer dirty. The file keeps its permissions;

@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const file = @import("file.zig");
@@ -154,13 +155,13 @@ const Work = struct {
 };
 
 fn readSnapshot(gpa: Allocator, io: Io, identity: []const u8) !Snapshot {
-    const handle = try Io.Dir.openFileAbsolute(io, identity, .{});
-    defer handle.close(io);
+    const opened = try file.openRegular(io, Io.Dir.cwd(), identity);
+    defer opened.file.close(io);
     // The file may have been replaced since the path-based cache check.
-    const stamp = try Stamp.fromStat(try handle.stat(io));
+    const stamp = try Stamp.fromStat(opened.stat);
     // Look ahead only far enough to validate a scalar crossing the limit.
     var bytes: [max_bytes + 3]u8 = undefined;
-    const n = try handle.readPositionalAll(io, &bytes, 0);
+    const n = try opened.file.readPositionalAll(io, &bytes, 0);
     var end = @min(n, max_bytes);
     if (n > max_bytes) {
         if (bytes[end - 1] == '\r' and bytes[end] == '\n') {
@@ -845,4 +846,57 @@ test "failed allocations release preview requests, identities and partial docume
             try expectText(result, "text");
         }
     }.load, .{tmp.dir});
+}
+
+const Racing = struct {
+    var vtable: Io.VTable = undefined;
+    var swapped: bool = false;
+    var swap_error: ?anyerror = null;
+
+    fn statFile(userdata: ?*anyopaque, dir: Io.Dir, sub_path: []const u8, options: Io.Dir.StatFileOptions) Io.Dir.StatFileError!Io.File.Stat {
+        const stat = try testing.io.vtable.dirStatFile(userdata, dir, sub_path, options);
+        if (!swapped and std.mem.endsWith(u8, sub_path, "/foo")) {
+            if (builtin.os.tag == .linux) {
+                swap(dir, sub_path) catch |err| {
+                    swap_error = err;
+                };
+            }
+        }
+        return stat;
+    }
+
+    fn swap(dir: Io.Dir, path: []const u8) !void {
+        const path_z = try std.posix.toPosixPath(path);
+        try dir.deleteFile(testing.io, path);
+        const rc = std.os.linux.mknodat(dir.handle, &path_z, std.os.linux.S.IFIFO | 0o600, 0);
+        if (std.posix.errno(rc) != .SUCCESS) return error.FifoNotCreated;
+        swapped = true;
+    }
+};
+
+// Verifies a candidate replaced by a FIFO after the path check neither blocks
+// the worker nor shutdown.
+test "a candidate replaced by a FIFO after the path check neither blocks the worker nor shutdown" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var editor: Editor = .init(testing.allocator, testing.io, tmp.dir, &keymap.default);
+    defer editor.deinit();
+    var progress: Progress = .{};
+
+    try writeAt(tmp.dir, "text", 100);
+    Racing.vtable = testing.io.vtable.*;
+    Racing.vtable.dirStatFile = Racing.statFile;
+    Racing.swapped = false;
+    Racing.swap_error = null;
+    const racing: Io = .{ .userdata = testing.io.userdata, .vtable = &Racing.vtable };
+    var preview: Preview = undefined;
+    try preview.start(testing.allocator, racing, tmp.dir, progress.notify());
+    defer preview.deinit();
+
+    const result = try progress.select(&preview, &editor, "foo");
+    try testing.expect(Racing.swapped);
+    try testing.expect(Racing.swap_error == null);
+    try testing.expect(result == .unavailable);
+    try testing.expectEqual(error.NotRegularFile, result.unavailable);
 }

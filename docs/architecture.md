@@ -37,15 +37,18 @@ The implementation and tests live together in
 
 - **An `Editor` owns buffers independently of their paths.** `BufferId`
   numbers start at one and are never reused. `scratch` creates an unnamed
-  plain-text buffer with no path entry. `saveNew` names it without changing
-  its number or `ViewId`. The editor also owns the views, shared registers
-  and search state, and language grammars.
-  It borrows the I/O, the directory paths are relative to, and the keymap.
+  plain-text buffer with no path entry. `saveAs` writes a buffer under a
+  new path, naming a scratch buffer or moving a named one, re-keying the
+  file lookup without changing its number or `ViewId`. The editor also
+  owns the views, shared registers and search state, and language
+  grammars. It borrows the I/O, the directory paths are relative to, and
+  the keymap.
   It must stay in place after `init`, since its views point into it.
 - **A file is opened once.** Files go by their absolute path: resolved,
   with symlinks followed, for a file that exists. For a missing file fie
   resolves the parent directory when it exists, otherwise it uses the
-  absolute path. `open` returns the view of a file already open; otherwise
+  absolute path. The buffer keeps this identity, and the editor's lookup
+  borrows it. `open` returns the view of a file already open; otherwise
   it opens the file in its language, as a missing file opens empty, and
   makes a view with a cursor at its start. Either way that view is focused.
   When opening fails, nothing is opened.

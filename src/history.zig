@@ -136,6 +136,9 @@ pub const Entry = struct {
     /// The selection set the edits were made at, with its selections before
     /// the first and after the last; null for edits no set made.
     author: ?Author,
+    /// The largest document length before, during or after this entry's
+    /// transactions, in the order they were made.
+    max_length: usize,
 
     pub const Author = struct {
         id: SelectionSetId,
@@ -180,6 +183,8 @@ pub const History = struct {
     saved: ?usize = 0,
     /// The next entry's list of transactions, allocated by `reserve`.
     spare: std.ArrayList(Transaction) = .empty,
+    /// The largest document length any retained entry can reach.
+    max_length: usize = 0,
 
     pub fn deinit(self: *History, gpa: Allocator) void {
         for (self.entries.items) |*entry| entry.deinit(gpa);
@@ -196,22 +201,57 @@ pub const History = struct {
     }
 
     /// Record `tx`, which must hold edits, and `author` as the newest entry,
-    /// discarding what could be redone. A `reserve` must have succeeded
-    /// since the last push.
-    pub fn push(self: *History, gpa: Allocator, tx: Transaction, author: ?Entry.Author) void {
+    /// made to a document of `before` bytes and now `after` bytes, discarding
+    /// what could be redone. A `reserve` must have succeeded since the last
+    /// push.
+    pub fn push(self: *History, gpa: Allocator, tx: Transaction, author: ?Entry.Author, before: usize, after: usize) void {
         std.debug.assert(tx.changes.items.len > 0);
+        const truncated = self.position < self.entries.items.len;
         for (self.entries.items[self.position..]) |*discarded| discarded.deinit(gpa);
         self.entries.shrinkRetainingCapacity(self.position);
         if (self.saved) |saved| {
             if (saved > self.position) self.saved = null;
         }
+        if (truncated) {
+            self.max_length = 0;
+            for (self.entries.items) |entry| self.max_length = @max(self.max_length, entry.max_length);
+        }
+        const reached = @max(maxDuring(before, tx.changes.items), after);
         var transactions = self.spare;
         self.spare = .empty;
         transactions.appendAssumeCapacity(tx);
-        self.entries.appendAssumeCapacity(.{ .transactions = transactions, .author = author });
+        self.entries.appendAssumeCapacity(.{ .transactions = transactions, .author = author, .max_length = reached });
         self.position += 1;
+        self.max_length = @max(self.max_length, reached);
+    }
+
+    /// Record that the entry at `index` gained `changes`, made to a document
+    /// of `before` bytes and now `after` bytes, as its newest transaction.
+    pub fn extendEntry(self: *History, index: usize, before: usize, after: usize, changes: []const Change) void {
+        std.debug.assert(changes.len > 0);
+        const reached = @max(maxDuring(before, changes), after);
+        self.entries.items[index].max_length = @max(self.entries.items[index].max_length, reached);
+        self.max_length = @max(self.max_length, reached);
+    }
+
+    /// The largest document length any state retained in the history can
+    /// have.
+    pub fn maxLength(self: *const History) usize {
+        return self.max_length;
     }
 };
+
+/// The largest document length reached while applying `changes` in order,
+/// starting from a document of `before` bytes.
+fn maxDuring(before: usize, changes: []const Change) usize {
+    var length = before;
+    var max = before;
+    for (changes) |change| {
+        length = length - (change.old_end - change.start) + (change.new_end - change.start);
+        max = @max(max, length);
+    }
+    return max;
+}
 
 fn expectText(doc: *const Document, expected: []const u8) !void {
     const text = try doc.slice(.{ .start = 0, .end = doc.len() }, std.testing.allocator);
@@ -252,6 +292,47 @@ test "Transaction undoes and redoes its edits" {
         try std.testing.expectEqual(made.new_end, redone.new_end);
     }
     try std.testing.expectEqual(12, doc.version);
+}
+
+test "History tracks the largest document length retained entries reach" {
+    const gpa = std.testing.allocator;
+    var doc = try Document.init("123", gpa);
+    defer doc.deinit();
+    var history: History = .{};
+    defer history.deinit(gpa);
+
+    // An entry tracks the largest length during its edits, not only its ends.
+    var tx: Transaction = .{};
+    try tx.replace(gpa, &doc, .{ .start = 3, .end = 3 }, "abcdefg");
+    try tx.replace(gpa, &doc, .{ .start = 3, .end = 10 }, "");
+    try expectText(&doc, "123");
+    try history.reserve(gpa);
+    history.push(gpa, tx, null, 3, 3);
+    try std.testing.expectEqual(10, history.maxLength());
+
+    // An edit that joins the newest entry raises the max with it.
+    var joined: Transaction = .{};
+    try joined.replace(gpa, &doc, .{ .start = 3, .end = 3 }, "12345678");
+    try history.entries.items[0].transactions.append(gpa, joined);
+    const joined_changes = history.entries.items[0].transactions.items[1].changes.items;
+    history.extendEntry(0, 3, 11, joined_changes);
+    try std.testing.expectEqual(11, history.maxLength());
+
+    // A new edit discards what could be redone, dropping a length only it
+    // could reach.
+    var out: Transaction = .{};
+    defer out.deinit(gpa);
+    try history.entries.items[0].transactions.items[1].undo(gpa, &doc, &out);
+    out.clear();
+    try history.entries.items[0].transactions.items[0].undo(gpa, &doc, &out);
+    out.clear();
+    history.position = 0;
+    var small: Transaction = .{};
+    try small.replace(gpa, &doc, .{ .start = 3, .end = 3 }, "z");
+    try history.reserve(gpa);
+    history.push(gpa, small, null, 3, 4);
+    try std.testing.expectEqual(1, history.entries.items.len);
+    try std.testing.expectEqual(4, history.maxLength());
 }
 
 test "Transaction records nothing for an empty edit" {

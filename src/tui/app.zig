@@ -50,11 +50,14 @@ pub fn run(process: std.process.Init, editor: *fie.editor.Editor) !void {
                 error.NoSuchBuffer => "No such buffer.",
                 error.NoAlternate => "No previous buffer.",
                 error.UnexpectedArgument => "Unexpected argument.",
-                error.AlreadyNamed => "This buffer already has a file. Use :w to save it.",
                 error.FileAlreadyOpen => "That file is already open. Choose a new path.",
                 error.PathAlreadyExists => "Path already exists. Choose a new path.",
                 error.BadPathName => "Invalid file name.",
                 error.FileNotFound => "File or parent directory not found.",
+                error.NoFileName => "This buffer has no file.",
+                error.FileChanged => "File changed on disk. Use :reload to load it, :w! to overwrite, or :bc! to discard.",
+                error.PathRedirected => "The path now leads to a different file. Not written.",
+                error.NotRegularFile => "Not a regular file.",
                 error.AccessDenied, error.PermissionDenied => "Permission denied.",
                 error.NoPreviousSearch => "No previous search. Use /, ? or * to search.",
                 error.EmptyPattern => "Cannot search for an empty selection.",
@@ -437,14 +440,18 @@ const App = struct {
                 editor.close(target, close.force) catch unreachable;
                 return editor.focused == null;
             },
+            .reload => {
+                try editor.reload(id);
+                self.message = .{ .info = "Reloaded" };
+            },
             .quit => |q| return if (q.force) true else self.safeQuit(),
             .write => |write| {
                 if (write.path) |path| {
-                    try editor.saveNew(id, path);
+                    try editor.saveAs(id, path);
                 } else if (editor.view(id).buffer.location == null) {
                     try self.askFilename(write.quit);
                     return false;
-                } else try editor.save(id);
+                } else try editor.save(id, if (write.force) .overwrite else .check);
                 if (write.quit) return self.safeQuit();
                 self.message = .{ .info = "Written" };
             },
@@ -458,6 +465,19 @@ const App = struct {
                         return false;
                     }
                     const file = editor.buffers.get(failed).?.location.?;
+                    if (err == error.FileChanged) {
+                        const number = @backingInt(failed);
+                        self.report("[{d}] {s} changed on disk. Use :b {d} then :reload or :w!, or :bc! {d} to discard.", .{ number, file.path, number, number });
+                        return err;
+                    }
+                    if (err == error.PathRedirected) {
+                        self.report("[{d}] {s} now leads to a different file. Not written.", .{ @backingInt(failed), file.path });
+                        return err;
+                    }
+                    if (err == error.NotRegularFile) {
+                        self.report("[{d}] {s} is not a regular file. Not written.", .{ @backingInt(failed), file.path });
+                        return err;
+                    }
                     self.report("Write failed [{d}] {s}: {s}", .{ @backingInt(failed), file.path, @errorName(err) });
                     return err;
                 };
@@ -1228,9 +1248,62 @@ test "scratch writes prompt for a literal path and respect quit only after succe
     const saved = try tmp.dir.readFileAlloc(std.testing.io, "日 notes.txt", gpa, .unlimited);
     defer gpa.free(saved);
     try std.testing.expectEqualStrings("x\n", saved);
-    try std.testing.expectError(error.AlreadyNamed, app.execute("w other"));
-    try std.testing.expectError(error.AlreadyNamed, app.execute("wq other"));
-    try std.testing.expectError(error.FileNotFound, tmp.dir.access(std.testing.io, "other", .{}));
+    _ = try app.execute("w other");
+    const other = try tmp.dir.readFileAlloc(std.testing.io, "other", gpa, .unlimited);
+    defer gpa.free(other);
+    try std.testing.expectEqualStrings("x\n", other);
+    try std.testing.expectEqualStrings("other", editor.view(editor.focused.?).buffer.location.?.path);
+    const original = try tmp.dir.readFileAlloc(std.testing.io, "日 notes.txt", gpa, .unlimited);
+    defer gpa.free(original);
+    try std.testing.expectEqualStrings("x\n", original);
+    try std.testing.expectError(error.FileAlreadyOpen, app.execute("wq other"));
+    try std.testing.expect(try app.execute("wq final.txt"));
+    const final = try tmp.dir.readFileAlloc(std.testing.io, "final.txt", gpa, .unlimited);
+    defer gpa.free(final);
+    try std.testing.expectEqualStrings("x\n", final);
+}
+
+test "reload loads an external change and leaves the buffer clean" {
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "note", .data = "disk\n" });
+    var editor = fie.editor.Editor.init(gpa, std.testing.io, tmp.dir, &fie.keymap.default);
+    defer editor.deinit();
+    _ = try editor.open("note");
+    var app = try App.init(&editor);
+    defer app.deinit();
+    try editor.view(editor.focused.?).pasteText("local\n");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "note", .data = "changed on disk\n" });
+    try std.testing.expectError(error.FileChanged, app.execute("w"));
+    try std.testing.expect(!try app.execute("reload"));
+    const buffer = editor.view(editor.focused.?).buffer;
+    const text = try buffer.document.slice(.{ .start = 0, .end = buffer.document.len() }, gpa);
+    defer gpa.free(text);
+    try std.testing.expectEqualStrings("changed on disk\n", text);
+    try std.testing.expect(!buffer.document.dirty);
+}
+
+test "external changes block an ordinary write but :w! overwrites" {
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "note", .data = "disk\n" });
+    var editor = fie.editor.Editor.init(gpa, std.testing.io, tmp.dir, &fie.keymap.default);
+    defer editor.deinit();
+    _ = try editor.open("note");
+    var app = try App.init(&editor);
+    defer app.deinit();
+    try editor.view(editor.focused.?).pasteText("local\n");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "note", .data = "changed on disk\n" });
+    try std.testing.expectError(error.FileChanged, app.execute("w"));
+    const external = try tmp.dir.readFileAlloc(std.testing.io, "note", gpa, .unlimited);
+    defer gpa.free(external);
+    try std.testing.expectEqualStrings("changed on disk\n", external);
+    _ = try app.execute("w!");
+    const saved = try tmp.dir.readFileAlloc(std.testing.io, "note", gpa, .unlimited);
+    defer gpa.free(saved);
+    try std.testing.expectEqualStrings("dlocal\nisk\n", saved);
 }
 
 test "commands only execute on Enter, and a failed write or dirty quit stays open" {
