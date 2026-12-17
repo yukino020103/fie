@@ -17,7 +17,7 @@ Proposed order, highest priority first. Items marked **Measure**, **Verify** or
   candidate with a FIFO cannot hang [picker shutdown](src/preview.zig).
 - [ ] Give users a way to recover from a write conflict or unusable destination:
   reload explicitly or save a copy elsewhere. Cover dangling symlinks and
-  missing parent directories. [Buffer commands](README.md#buffer-commands)
+  missing parent directories. [Buffer commands](docs/usage.md#buffer-commands)
 
 ## 2. Keep terminal input from losing work
 
@@ -42,7 +42,7 @@ Proposed order, highest priority first. Items marked **Measure**, **Verify** or
   across power loss, including file and directory synchronization failures.
 - [ ] **Decide** which metadata to preserve or warn about on replacement:
   ownership, hard links, special permission bits, ACLs and extended attributes.
-  [Current file behavior](README.md#current-file-behavior)
+  [File handling](docs/buffers.md#file-handling)
 - [ ] Keep every replayable history state within Tree-sitter's offset limit
   when [naming a scratch buffer](src/buffer.zig). Cover undo and redo through
   oversized intermediate states without hitting `catch unreachable`.
@@ -57,7 +57,7 @@ Proposed order, highest priority first. Items marked **Measure**, **Verify** or
   and [word motions](src/document.zig).
 - [ ] **Measure** large-file open time, peak memory, incremental parsing and
   cursor-only redraws. Separate [highlight queries](src/syntax.zig) and predicate
-  copies from layout. [Existing performance note](README.md#theme-and-syntax-colors)
+  copies from layout. [Existing performance note](docs/syntax.md#theme-and-syntax-colors)
 - [ ] **Measure** [literal search](src/search.zig) with large patterns and many
   [selections](src/selection.zig), plus anchor mapping across large edit batches.
 - [ ] **Measure** [file picker](src/tui/file_picker.zig) input latency and peak
@@ -65,7 +65,7 @@ Proposed order, highest priority first. Items marked **Measure**, **Verify** or
 
 ## 5. Settle interfaces before adding dependent features
 
-- [ ] **Decide** how user and agent edits share [undo history](README.md#current-history-behavior),
+- [ ] **Decide** how user and agent edits share [undo history](docs/buffers.md#undo-history),
   including interleaved edits, partial failures and changes made during a search.
 - [ ] **Decide** how multiple [views](src/editor.zig) of one buffer affect focus,
   alternate-buffer history, picker targets and closing the last view.
@@ -87,9 +87,9 @@ Proposed order, highest priority first. Items marked **Measure**, **Verify** or
   messages. Check literal escape-looking names against [escaped labels](src/tui/file_picker.zig).
 - [ ] Clarify [preview](src/preview.zig) and [discovery](src/discovery.zig) feedback
   for prefix-only binary detection, failed syntax parsing and skipped directories.
-- [ ] **Decide** when to revisit [Unicode word classes](README.md#current-document-behavior),
-  [grapheme widths](README.md#current-display-width-behavior), mixed line endings,
-  [language support](README.md#current-language-behavior) and query predicates.
+- [ ] **Decide** when to revisit [Unicode word classes](docs/text.md#document),
+  [grapheme widths](docs/display.md#display-width), mixed line endings,
+  [language support](docs/syntax.md#languages) and query predicates.
 - [ ] Before distribution, build from a clean [source package](build.zig.zon)
   containing the vendored dependencies. Check that [installation](build.zig)
   includes the [zlob notice](LICENSES/zlob.txt) and other required notices.

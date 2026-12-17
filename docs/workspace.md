@@ -1,0 +1,90 @@
+# Workspace and file discovery
+
+[Discovery](#discovery) · [Fuzzy matching](workspace.md#fuzzy-matching) · [Previews](#previews) · [Tasks](#tasks)
+
+## Discovery
+
+`workspaceRoot` returns the nearest ancestor containing `.git` (including
+a linked-worktree `.git` file) or `.jj`. Outside a repository it returns
+the starting directory. The walk respects inherited Git ignore rules,
+`.git/info/exclude`, `core.excludesFile`, `.ignore`, and nested ignore
+files. Hidden entries are omitted. Symlinked directories are never
+followed; symlinks to regular files are listed under their own path.
+
+[`discovery.Walk`](../src/discovery.zig) streams owned batches of paths
+relative to the walk root on a worker thread started through a
+[`Task`](../src/task.zig) handle. Call `take()` from the UI thread; it returns a
+batch, `pending`, or `done`. Release each batch with `deinit()`.
+`cancel()` signals discovery to stop, closes the bounded result queue,
+then joins the worker; it also releases unclaimed batches. Closing the
+queue first wakes a producer that is blocked on a full queue.
+
+The worker calls the optional `Notify.wake` from its walk thread. Use it
+to wake an event loop; drain results on the UI thread. Allocator, `Io`, and
+notification context must be thread-safe and outlive the walk.
+
+Discovery uses [zlob](https://github.com/dmtrKovalenko/zlob), pinned in
+`build.zig.zon` to `dc8b987`. It is a deliberate dependency for fast first
+results and full workspace discovery. Local comparisons with Git-backed
+discovery showed lower first-batch latency and total walk time. Keep other
+helpers dependency-free when practical. Debug builds compile zlob as
+ReleaseSafe. Binaries that include zlob must carry its MIT notice, kept in
+[LICENSES/zlob.txt](../LICENSES/zlob.txt).
+
+## Fuzzy matching
+
+[`fuzzy.Matcher`](../src/fuzzy.zig) ranks candidate strings independently
+of [literal document search](usage.md#literal-search). It doesn't open files or
+change selections. Compile a query with `setQuery`, call `score` for each
+candidate, then call `positions` for the results that need highlighting.
+
+- **Match in order.** A query matches a subsequence of Unicode scalars.
+  ASCII letters ignore case unless `case_sensitive` is set. Other scalars
+  match exactly, without normalization. Invalid UTF-8 is rejected. An empty
+  query scores zero for every valid candidate; a miss returns `null`.
+- **Higher scores rank first.** Consecutive matches, exact case, path and
+  word starts, and lowercase-to-uppercase transitions earn bonuses. Opening
+  a gap costs more than extending it. `prefer_basename` rewards matches
+  after the last `/` or `\`. On equal scores within a candidate prefer the
+  earliest end, then closer preceding matches. Candidate ordering on ties
+  is up to the caller.
+- **Offsets refer to the original UTF-8.** `positions` returns the same
+  score and fills one byte offset per query scalar. Provide `queryLen()`
+  slots or more. The matcher reuses working storage and borrows candidates
+  only for the duration of each call.
+- **Bounded scoring.** Reject misses in a linear pass. When query scalars
+  times candidate bytes is at most 65,536, use optimal dynamic programming
+  with one rolling row; only `positions` needs a traceback table (at most
+  128 KiB). Above that budget, score the earliest greedy alignment in
+  linear time instead. This can change ranking, not whether an item matches.
+
+## Previews
+
+In the [file picker](usage.md#file-picker), discovery streams in the
+background. The application thread drains available batches and filters
+or ranks on prompt changes and new batches.
+
+- Open files show the live buffer near its cursor, including unsaved
+  edits. Other files [preview](../src/preview.zig) from the beginning, up to
+  64 KiB. Text appears first; after a selection has stayed put for 150 ms,
+  syntax parsing runs in the background for [known languages](syntax.md#languages).
+  Highlighting of a truncated file can be approximate. Binary, unreadable
+  and truncated files are marked in the preview.
+- The picker keeps up to 16 recent documents. Reselecting a file checks
+  its modification time and size. External changes that preserve both can
+  go unnoticed. Resizing rewraps the preview without reloading it. Narrow
+  terminals hide the preview; showing it again rechecks the file.
+
+## Tasks
+
+[`task.Task`](../src/task.zig) is a small Zig concurrency wrapper around a
+`std.Io` task. Its handle starts void-returning work with `start`,
+reports completion without blocking through `isDone`, waits with `join`,
+and requests cancellation before waiting with `cancelAndJoin`.
+Cancellation is cooperative: `cancelAndJoin` requests cancellation and
+waits, but does not itself wake a task blocked in code that never
+observes cancellation. For that reason discovery keeps its own stop
+flag and queue close before calling `join`, rather than relying on
+`cancelAndJoin` to unblock its worker. The concurrency and task
+execution details live in this module to keep compiler-upgrade
+migration contained.

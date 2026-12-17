@@ -1,0 +1,127 @@
+# Buffers and files
+
+[Buffer](#buffer) · [Undo history](#undo-history) · [File handling](#file-handling) · [Registers](#registers)
+
+## Buffer
+
+The implementation and tests live together in
+[src/buffer.zig](../src/buffer.zig).
+
+- **A `Buffer` owns a document and everything that follows its edits.**
+  That is its `Syntax` when it has a language, one selection set per
+  view or agent, and independent anchors. Selection set ids and anchor
+  ids are never reused; an unknown id is a caller bug. The `Grammar` is
+  shared by every buffer in its language and must outlive them.
+- **Anchors track byte positions at code-point boundaries.** Edits before
+  an anchor shift it. Inserting exactly there leaves it before the new
+  text; removing text containing it moves it to the start of the change.
+  Undo and redo map anchors from their current positions rather than
+  restoring old scroll positions.
+- **Text changes through `edit`, `erase`, `undo` and `redo`.** `erase`
+  combines overlapping insert-mode deletions before editing. `edit` takes a
+  `TextTransform` and the id of the selection set it applies at, as one
+  undo step. Even on partial failure, every other selection set and all
+  anchors follow its changes and the syntax tree is updated before it
+  returns. `select` applies a `SelectionTransform` to one set
+  alone, changing no text and recording no history; so does
+  `addSelection`.
+- **A buffer with a language stays under 4 GiB.** `edit` fails with
+  `DocumentTooLarge` before editing when the text it would add at every
+  selection could grow the document past Tree-sitter's 32-bit offsets, so
+  the tree never falls behind the document. A buffer without a language
+  has no such limit, and no highlights.
+- **One allocator.** A `Buffer` keeps the allocator it was given and uses
+  it for the document, selection sets, anchors, transaction and history.
+
+## Undo history
+
+The implementation and tests live together in
+[src/history.zig](../src/history.zig), used by
+[src/buffer.zig](../src/buffer.zig).
+
+- **One linear history per buffer.** Each entry is one undo step: the
+  transactions of one or more edits and the selections of the set they
+  were made at, before the first and after the last. A failed edit is
+  recorded with what it changed. Save's added final line break is
+  addressed by a cursor at the end of the text in a selection set of its
+  own, and recorded as an entry with no author. A new entry discards what
+  could be redone, and the history has no size limit.
+- **A set's edits are one undo step each, or join an open step.**
+  `beginStep` opens a step for a selection set and `endStep` closes it.
+  While it is open, each `edit` at the set joins the newest entry if that
+  entry holds the step's earlier edits; otherwise it starts a new entry
+  that later edits join. Another set's edit, an undo or redo, and a save
+  each split the step there: the step stays open, and the next edit starts
+  a new entry. So an undo never stops partway through another set's edit,
+  and undoing back to a save always reaches the saved text.
+- **`undo` and `redo` act on the buffer's history**, whichever set made the
+  edit, so undo also takes back an agent's edit. `undo` replays an entry's
+  edits inverted, newest first; `redo` replays them in order. The entry's
+  author gets back its selections from before or after it, every other set
+  is mapped, and the tree follows. With nothing to undo or redo, nothing
+  happens.
+- **Recording can't fail after an edit.** `edit` reserves room in the
+  history, or in the entry it joins, and copies the author's selections
+  before editing. A replay that fails partway keeps what it replayed,
+  which every set follows, as an entry of its own that undo takes back.
+- **Undo and redo know the saved text.** The history remembers its
+  position at the last save. Arriving back at it marks the document saved;
+  an edit that discards it leaves the buffer dirty until the next save.
+
+## File handling
+
+Line endings live in [src/file.zig](../src/file.zig); opening and saving in
+[src/buffer.zig](../src/buffer.zig).
+
+- **`Buffer.open` reads a whole file.** The file must be valid UTF-8, or
+  opening fails with `InvalidUtf8` and no buffer is made. A missing file
+  gives an empty buffer that `save` creates. The buffer borrows the
+  directory handle it was opened in, which must stay open while it can
+  save. `Buffer.init` makes a buffer with no file.
+- **CRLF files are held with LF.** A file is CRLF when it has an LF and
+  every LF follows a CR; its CRs before LFs are dropped on opening and put
+  back on saving. A file with mixed endings is held as it is, its `\r`
+  characters included, so it saves unchanged. A converted file's byte
+  offsets differ from the file on disk by one per line.
+- **Saving adds a missing final line break.** As in Helix, non-empty text
+  that doesn't end with LF first gets one, as an edit that every selection
+  set and the syntax tree follow; the file then gets it in its line ending.
+- **Naming a scratch buffer never overwrites a path.** The first write
+  refuses open paths, existing files, directories and symlinks, including
+  dangling ones. It installs the temporary file atomically without
+  replacement. Only success attaches the path and its language, preserving
+  the buffer's identity, selections, scroll anchors and undo history.
+  A failed write leaves it unnamed; as with an ordinary save, a final LF
+  already added to the document remains undoable.
+- **Saving refuses read-only files**, including through a symlink. The
+  buffer keeps its unsaved edits.
+- **Saving replaces the file whole.** The text goes to a temporary file in
+  the same directory, which then replaces the file, so a failed save leaves
+  the file as it was and the buffer dirty. The file keeps its permissions;
+  a new file gets the default ones. Through a symlink, the link's target is
+  replaced and the link stays; saving through a symlink to a missing file
+  fails. The file's owner and any hard links are not kept. A successful
+  save marks the document saved.
+
+## Registers
+
+The implementation and tests live in [src/register.zig](../src/register.zig);
+yanking and pasting are in [src/view.zig](../src/view.zig).
+
+- **A register holds one value per selection.** `Registers` maps a
+  character to a list of text values, which it owns; writing a register
+  replaces its values. `_` discards what is written and reads as empty.
+  Views share the `Registers` they are given.
+- **Yank copies each selection's text** into the register (`y`). `d` and
+  `c` yank before deleting; `Alt-d` and `Alt-c` don't.
+- **Paste inserts the values and selects them.** `p` inserts after each
+  selection and `P` before it, in one undo step. Values go to the
+  selections in order, the last to every selection past the last value,
+  and a count repeats each value. When any value ends with a line break,
+  the values go on lines of their own: `p` at the start of the line after
+  each selection's last line, `P` at the start of its first line.
+- **Replace swaps each non-empty selection's text** for the values, in the
+  same order and with a count as paste (`R`); empty selections get none,
+  and the new text stays selected.
+- **Yanking, deleting, pasting and replacing leave select mode,** as in
+  Helix.

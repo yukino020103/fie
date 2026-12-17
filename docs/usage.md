@@ -1,0 +1,236 @@
+# Using fie
+
+[Startup and screen](#startup-and-screen) · [Modes and movement](#modes-and-movement) · [Line editing](#line-editing) · [Literal search](#literal-search) · [Buffer commands](#buffer-commands) · [Buffer picker](#buffer-picker) · [File picker](#file-picker)
+
+## Startup and screen
+
+Without arguments fie opens an empty scratch buffer. Pass multiple UTF-8 files to open them in order
+and focus the first. Duplicate paths reuse a buffer. A missing file starts
+empty and is created on the first write. If opening any file fails, fie
+reports its path and exits before entering terminal mode. See `fie --help`.
+
+- The [gutter](../src/tui/renderer.zig) shows the primary cursor's absolute
+  line number and the distance in document lines to every other line,
+  including in insert mode. `↪` marks a wrapped continuation. The focused
+  line is underlined unless selecting or using multiple cursors.
+- The status line shows the mode, path, `[+]` for unsaved edits, selection
+  count, one-based document line and display column, and line endings.
+  It stays on the second row from the bottom. Prompts and messages share
+  the last row; messages last until the next input. On a two-row screen
+  they replace status, and on a one-row screen they replace text.
+
+## Modes and movement
+
+Press `i` to insert, `Esc` for normal mode and `v` to select. Move with
+`h`, `j`, `k`, `l` or the arrows. Use `u` to undo and `U` to redo.
+See the [keymap](../src/keymap.zig) for all default bindings.
+
+- **Three modes: normal, insert and select.** Select mode is normal mode
+  whose motions extend. Entering insert mode opens an undo step for the
+  view's selection set and leaving it closes the step, so a typing session
+  undoes at once; `Ctrl-s` in insert mode closes the step and opens another.
+  Undo restores the selections as they were when the step's first edit
+  was made.
+- **`j` and `k` move by document line; `Alt-j` and `Alt-k` by visual row.**
+  Both take counts in normal and select modes and extend in select mode.
+  Down and Up move by visual row in all three modes.
+- **`Ctrl-u` and `Ctrl-d` scroll up and down half a page** in normal and
+  select modes. They move each cursor by half the text height in visual
+  rows, rounded down but at least one. Counts multiply that distance.
+  Select mode extends. The primary cursor keeps its screen row where
+  document boundaries and scroll margins allow. These commands require
+  a nonempty viewport. In insert mode and prompts `Ctrl-u` still deletes
+  back to the start.
+- **Insert mode types at each block cursor,** as Helix does; Backspace
+  deletes the character before it, and the arrows move it. `Ctrl-n` and
+  `Ctrl-p` move down and up one visual row, just like Down and Up, including
+  within a wrapped line. `Ctrl-f` and `Ctrl-b` move by character. The keys into
+  insert mode place the cursors first: `i` turns each selection backward,
+  so its cursor is on its first character; `I` puts a cursor on its line's
+  first non-blank character, or its start on a blank line; `A` on its
+  line's line break; `o` and `O` open a line below or above and select its
+  line break, with one line per selection and a line break first after a
+  last line without one; `c` deletes the selection. In select mode, `I`
+  and `A` extend instead.
+- **`a` types after each selection's text.** It points each selection
+  forward and takes in the character after it, so typed text goes inside
+  the selection; leaving insert mode gives that character back. A
+  non-empty last selection that ends the text first gets a line break
+  after it to take in, which joins the typing session's undo step.
+- **Counts follow Helix.** In normal and select mode a digit that isn't
+  bound adds to a count, and `0` only continues one. Each action decides
+  what a count means: moves by characters, lines or words and line
+  selection multiply by it, `gg` takes it as the line to go to, undo and
+  redo repeat, and [searches](#literal-search) count occurrences.
+- **Unbound keys.** In insert mode, an unbound character without Ctrl or
+  Alt is typed. Any other unbound key cancels a count, prefix or register
+  and does nothing else.
+- **`"` chooses a register for the next key.** The character typed after
+  `"` names the register the next key's actions use, `"` by default; a
+  count typed before `"` carries over. Any other key cancels both.
+- A bracketed terminal paste is literal text, not keystrokes. It inserts
+  at each cursor in insert mode, goes after each selection in normal mode,
+  and replaces selections in select mode. It leaves registers alone.
+  Pasting into the prompt doesn't run a command.
+
+See [Registers](buffers.md#registers) for yank, delete, paste and replace.
+
+## Line editing
+
+The [command and search prompts](../src/tui/prompt.zig) and insert mode share these
+[default bindings](../src/keymap.zig). In a document, line boundaries are
+logical, not soft wraps. In the prompt, Home and End address the whole
+input. Pasting inserts at the cursor without running commands.
+
+| Key | Action |
+|---|---|
+| `Left` / `Ctrl-b`, `Right` / `Ctrl-f` | Move one Unicode character back or forward |
+| `Home` / `Ctrl-a`, `End` / `Ctrl-e` | Move to the start or end |
+| `Alt-b`, `Alt-f` | Move back or forward one word |
+| `Ctrl-w`, `Alt-d` | Delete back or forward one word |
+| `Ctrl-u` | Delete back to the start |
+| `Backspace` | Delete the preceding character |
+| `Esc`, `Ctrl-[` | Cancel the prompt or leave insert or select mode |
+
+Word commands skip adjacent whitespace, then take one run of the same
+[character class](../src/document.zig), never crossing LF. For `foo.bar`,
+`Alt-f` stops after `foo`, then after `.`, then after `bar`. Insert-mode
+deletions act at every cursor and join the typing session's undo step.
+Traditional terminals can send the same byte for `Ctrl-[` and `Esc`.
+
+## Literal search
+
+Matching is exact and case-sensitive, even across line breaks. Type the
+text to find, then press Enter to select the match or Esc to cancel.
+See [search implementation](architecture.md#literal-search) for the algorithm.
+
+- **`/` and `?` preview matches as you type** in normal and select modes.
+  [Each preview](../src/tui/search.zig) starts from the committed selections.
+  `3/foo` previews the third following `foo`. In select mode the preview
+  extends each selection through its match. In insert mode both keys
+  type their characters.
+- **Enter confirms; Esc or `Ctrl-[` cancels.** Cancellation restores the
+  original scroll anchor, selections and highlighting without changing
+  the remembered search. With no match, the original view returns and
+  Enter leaves the prompt open for corrections. Enter on an empty prompt
+  repeats the previous literal in the requested direction, or closes
+  silently if there is no previous search.
+- **Visible matches stay highlighted** after confirmation. Esc in normal
+  mode hides them without forgetting the pattern. `n`, `N` and `*` show
+  them again. The renderer streams overlapping occurrences including
+  those crossing the screen edges. Selections and cursors take priority.
+- **`*` remembers the primary selection literally and jumps forward.** A
+  single character stays a single character. The editor shares the pattern
+  between views, independently of registers. An empty selection or a
+  failed allocation leaves the previous search intact.
+- **`n` repeats the search, `N` reverses it once.** In normal mode the
+  whole match is selected, pointing in the search direction. In select
+  mode `n` and `N` extend from the anchor through the match. In insert
+  mode all three keys type their characters.
+- **Counts include overlapping matches.** Search orders matches by start
+  byte, starting strictly beyond the current match's start or, for other
+  selections, the block cursor. Each selection searches independently.
+  Results are sorted and merged like other [motions](text.md#selections).
+  Searching doesn't edit text or add undo steps.
+- **Search wraps at either end of the file** and reports the wrap on the
+  bottom row. A full cycle counts the matches so even very large counts
+  need at most one more pass per selection. With no match, the selections
+  stay unchanged.
+
+## Buffer commands
+
+- In normal or select mode, `:` opens the command prompt. `Enter` runs
+  the command and `Esc` cancels. See [line editing](#line-editing) for
+  movement and deletion keys.
+- `[scratch N]` is an unnamed buffer. Use `:w notes.tex` or
+  `:wq notes.tex` to give it a new file. Without a path, either command
+  stays in the prompt with a space ready for the filename. Spaces within
+  the path are literal; don't quote it. Once named, use `:w` or `:wq`
+  without a path. A different name is not supported for a named buffer.
+
+[Commands](../src/command.zig) act on the current buffer unless given a
+target. With several buffers, `[N]` before a filename is its stable buffer
+number, not its position. Scratch labels always show their number. `#`
+means the previously focused buffer; initially there is none.
+
+In normal and select modes, `gn` and `gp` go to the next and previous
+buffer. A count jumps directly in opening order, wrapping across the ends.
+`ga`, `Ctrl-6` and `Ctrl-^` toggle the alternate buffer. With a count,
+`Ctrl-6` and `Ctrl-^` go to that stable number instead: `3 Ctrl-6` is
+`:b 3`. A full cycle keeps the previous alternate. A jump over several
+buffers makes the starting buffer the alternate, not the last one skipped.
+
+| Command | Action |
+|---|---|
+| `:e <path>` | Open or refocus a file, relative to the working directory or absolute. Spaces in the path are literal. |
+| `:new` | Create a new scratch buffer. Keep the old one even if empty. |
+| `:ls` | Open the [buffer picker](#buffer-picker), also bound to `Space b`. |
+| `:bn`, `:bp` | Cycle forward or backward in opening order, wrapping at either end. |
+| `:b 3`, `:b#` | Focus buffer 3, or toggle between the current and previous buffers. |
+| `:bc`, `:bc 3`, `:bc #` | Close the current, numbered or previous buffer. `:bc#` also works. Refuse unsaved changes. |
+| `:bc!`, `:bc! 3`, `:bc! #` | Discard changes in the targeted buffer only. |
+| `:w`, `:wa` | Write the current buffer, or all modified buffers. |
+| `:q`, `:q!` | Quit if every buffer is clean, or discard **all** unsaved changes. |
+| `:wq`, `:wqa` | Write the current buffer or all modified buffers, then quit only if all are clean. |
+
+Closing a hidden buffer leaves focus alone. Closing the final buffer exits.
+Each view retains its own selections, mode, history in its buffer, and
+[viewport](display.md#viewport). Returning after a resize reflows
+the text at the new width. Registers and the search pattern remain shared.
+
+Before `:wa` or `:wqa` writes anything, a modified scratch buffer takes
+focus with `:w ` ready for its filename. Name it and repeat the original
+command. Empty, unmodified scratch buffers don't block saving or quitting.
+Writes proceed in opening order and stop at the first failure. Earlier
+successful writes stand; the editor stays open.
+
+## Buffer picker
+
+Press `Space b` in normal or select mode, or run `:ls`. Type to
+[fuzzy match](workspace.md#fuzzy-matching) paths or scratch labels. The
+[picker](../src/tui/picker.zig) prefers basename matches and ignores ASCII
+case. With an empty query or tied scores, the alternate buffer comes
+first, then the others in opening order. Numbers are stable buffer ids;
+`+` marks unsaved edits.
+
+- `Ctrl-n` / `Ctrl-p` or Down / Up move through results. `Ctrl-d` /
+  `Ctrl-u` move down / up half the visible list. `Ctrl-w` deletes the
+  previous word. Other [prompt editing keys](#line-editing) still work.
+- The preview shows the in-memory document near its cursor, including
+  unsaved edits. Narrow terminals show only the list. Browsing leaves
+  focus, alternate-buffer history, selections and scroll positions alone.
+- Enter focuses the selected result. With no matches, Enter leaves the
+  picker open. `Esc` or `Ctrl-[` cancels without switching buffers.
+
+## File picker
+
+Press `Space f` in normal or select mode to list files under the workspace
+root. The [file picker](../src/tui/file_picker.zig) starts from the editor's
+working directory. The root is the closest enclosing directory with a `.git`
+or `.jj` marker, or the working directory when there is none. Hidden and ignored
+entries are excluded. The popup shows the safe root path, a
+`matches/discovered` count and `scanning`, `complete` or `error` status.
+Paths with invalid UTF-8 or terminal controls are rendered safely, never
+written raw. On wide terminals the selected file appears beside the list.
+
+- Typing filters and ranks paths with the same [fuzzy matcher](workspace.md#fuzzy-matching)
+  and highlights the matched characters. `Ctrl-n` / `Ctrl-p` or Down / Up
+  move through results, `Ctrl-d` / `Ctrl-u` move down / up half the visible
+  list, `Ctrl-w` deletes the previous word, and the other
+  [prompt editing keys](#line-editing) work as in the buffer picker.
+- The popup updates while scanning. The best match stays selected as
+  results arrive until you move; after moving, a rerank keeps the selected
+  path, and editing the query returns to the best match. Partial results
+  remain visible after a scan error, with the header showing `error`.
+- The empty list distinguishes scanning, no visible files, no matching
+  files and scan failure.
+- Open files show unsaved edits near the cursor. Other files show a
+  [preview](workspace.md#previews) from the beginning.
+- Enter opens the selected path relative to the root, like `:e`. Browsing
+  leaves the current buffer and focus alone. With no matches, Enter leaves
+  the picker open. A selected path that has since disappeared still follows
+  [Editor.open](architecture.md#editor): a missing file opens empty and
+  is created on its first write.
+- `Esc` or `Ctrl-[` cancels without opening anything. Closing the picker
+waits for discovery and preview work to stop, so it can pause on slow
+  filesystem operations or an in-progress parse.
