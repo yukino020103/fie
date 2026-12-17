@@ -22,6 +22,8 @@ the visible files in a workspace. An `Editor` owns named and scratch
 buffers, their views, the registers and the languages, and sends keys to
 the focused view.
 
+See the [prioritized TODO list](TODO.md) for proposed fixes and open decisions.
+
 ## Run fie
 
 With Zig 0.17.1, run `zig build run -- src/editor.zig` or `zig build`
