@@ -76,6 +76,18 @@ pub const Viewport = struct {
         self.placeAt(after, index);
     }
 
+    /// Scroll without moving any cursor. The top and bottom keep the scroll
+    /// margins, and the document start still clamps the top row.
+    pub fn alignCursor(self: *Viewport, view: *const View, alignment: Alignment) error{LayoutUnavailable}!void {
+        if (self.width == 0 or self.height == 0) return error.LayoutUnavailable;
+        const bottom = self.bottomRow();
+        self.placeAt(self.primaryCursor(view), switch (alignment) {
+            .center => (self.height - 1) / 2,
+            .top => self.height - 1 - bottom,
+            .bottom => bottom,
+        });
+    }
+
     const ScreenRow = struct { index: usize, at_start: bool };
 
     fn screenRow(self: *const Viewport, cursor: usize) ?ScreenRow {
@@ -131,6 +143,8 @@ pub const Viewport = struct {
         };
     }
 };
+
+pub const Alignment = enum { center, top, bottom };
 
 pub const VisibleRows = struct {
     rows: layout.Rows,
@@ -201,6 +215,79 @@ test "half pages keep the primary screen row, move all cursors and clamp saturat
     try std.testing.expectEqual(0, vp.primaryCursor(&view));
     try expectRows(&vp, &.{ 0, 2, 4, 6, 8 });
     try std.testing.expectEqual(0, buf.history.entries.items.len);
+}
+
+test "zz, zt and zb align the primary cursor's row within the margins without moving cursors" {
+    const gpa = std.testing.allocator;
+    var buf = try Buffer.init(gpa, "0\n1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12\n13\n14\n15\n16\n17\n18\n19", null);
+    defer buf.deinit();
+    var registers: Registers = .init(gpa);
+    defer registers.deinit();
+    var state: @import("search.zig").Search = .{ .gpa = gpa };
+    defer state.deinit();
+    var view = try View.init(&buf, .point(2), &keymap.default, &registers, &state);
+    defer view.deinit();
+    try buf.addSelection(view.selections, .point(20));
+    const before = try gpa.dupe(@import("selection.zig").Selection, view.selectionSet().items.items);
+    defer gpa.free(before);
+    var vp = try Viewport.init(&buf, 8, 5);
+    defer vp.deinit();
+    vp.scrolloff = 1;
+    const context: @import("action.zig").Context = .{ .viewport = &vp };
+    const Case = struct { key: u21, rows: []const usize };
+    for ([_]Case{
+        .{ .key = 'z', .rows = &.{ 16, 18, 20, 23, 26 } },
+        .{ .key = 't', .rows = &.{ 18, 20, 23, 26, 29 } },
+        .{ .key = 'b', .rows = &.{ 14, 16, 18, 20, 23 } },
+    }) |case| {
+        try view.handle(.char('z'), context);
+        try view.handle(.char(case.key), context);
+        try expectRows(&vp, case.rows);
+        // The redraw's reveal keeps the alignment.
+        vp.revealCursor(&view);
+        try expectRows(&vp, case.rows);
+    }
+    try std.testing.expectEqualSlices(@import("selection.zig").Selection, before, view.selectionSet().items.items);
+
+    // Near BOF the first line clamps the top; near EOF space shows below it.
+    buf.select(view.selections, .{ .move = .{ .motion = .{ .line_number = 2 }, .extend = false } }, 8);
+    try view.handle(.char('z'), context);
+    try view.handle(.char('b'), context);
+    try expectRows(&vp, &.{ 0, 2, 4, 6, 8 });
+    buf.select(view.selections, .{ .move = .{ .motion = .last_line, .extend = false } }, 8);
+    try view.handle(.char('z'), context);
+    try view.handle(.char('t'), context);
+    try expectRows(&vp, &.{ 44, 47 });
+
+    vp.height = 0;
+    try view.handle(.char('z'), context);
+    try std.testing.expectError(error.LayoutUnavailable, view.handle(.char('z'), context));
+}
+
+test "zz, zt and zb align a wrapped line by the cursor's visual row" {
+    const gpa = std.testing.allocator;
+    var buf = try Buffer.init(gpa, "abcdefghijklmnopqrst\nend", null);
+    defer buf.deinit();
+    var registers: Registers = .init(gpa);
+    defer registers.deinit();
+    var state: @import("search.zig").Search = .{ .gpa = gpa };
+    defer state.deinit();
+    // Width 8 wraps the first line into rows at 0, 8, 12, 16 and 20.
+    var view = try View.init(&buf, .point(13), &keymap.default, &registers, &state);
+    defer view.deinit();
+    var vp = try Viewport.init(&buf, 8, 3);
+    defer vp.deinit();
+    vp.scrolloff = 0;
+    const context: @import("action.zig").Context = .{ .viewport = &vp };
+    for ([_]struct { key: u21, rows: []const usize }{
+        .{ .key = 'z', .rows = &.{ 8, 12, 16 } },
+        .{ .key = 't', .rows = &.{ 12, 16, 20 } },
+        .{ .key = 'b', .rows = &.{ 0, 8, 12 } },
+    }) |case| {
+        try view.handle(.char('z'), context);
+        try view.handle(.char(case.key), context);
+        try expectRows(&vp, case.rows);
+    }
 }
 
 test "half pages extend by wrapped rows, including a one-row viewport" {

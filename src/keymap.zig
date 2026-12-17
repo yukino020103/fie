@@ -119,6 +119,11 @@ fn motions(comptime extend: bool) []const Binding {
         bind(.altChar('k'), move(.{ .visual_up = 1 }, extend)),
         bind(.ctrlChar('u'), &.{.{ .view = .{ .half_page = .up } }}),
         bind(.ctrlChar('d'), &.{.{ .view = .{ .half_page = .down } }}),
+        .{ .key = .char('z'), .then = .{ .table = &.{
+            bind(.char('z'), &.{.{ .view = .{ .align_cursor = .center } }}),
+            bind(.char('t'), &.{.{ .view = .{ .align_cursor = .top } }}),
+            bind(.char('b'), &.{.{ .view = .{ .align_cursor = .bottom } }}),
+        } } },
         bind(down, move(.{ .visual_down = 1 }, extend)),
         bind(up, move(.{ .visual_up = 1 }, extend)),
         bind(home, move(.line_start, extend)),

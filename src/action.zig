@@ -67,6 +67,9 @@ pub const BufferAction = union(enum) {
 
 pub const ViewAction = union(enum) {
     half_page: @import("layout.zig").Direction,
+    /// Scroll so the primary cursor's row sits at the center, top or bottom
+    /// of the viewport, within the scroll margins.
+    align_cursor: @import("viewport.zig").Alignment,
     dismiss_matches,
     enter_mode: Mode,
     /// In insert mode, end the undo step and start another.

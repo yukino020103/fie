@@ -41,6 +41,11 @@ See the [keymap](../src/keymap.zig) for all default bindings.
   document boundaries and scroll margins allow. These commands require
   a nonempty viewport. In insert mode and prompts `Ctrl-u` still deletes
   back to the start.
+- **`zz`, `zt` and `zb` scroll the primary cursor's row to the center, top
+  or bottom** of the viewport in normal and select modes, without moving
+  any cursor. The top and bottom keep the scroll margin, and the view cannot
+  scroll above the first line. Counts are ignored. These commands require a
+  nonempty viewport.
 - **Insert mode types at each block cursor,** as Helix does; Backspace
   deletes the character before it, and the arrows move it. `Ctrl-n` and
   `Ctrl-p` move down and up one visual row, just like Down and Up, including

@@ -327,7 +327,7 @@ pub const Editor = struct {
                 }
                 const id = self.focused orelse break;
                 const context: Context = switch (act) {
-                    .view => |v| if (v == .half_page) dispatch.forView(id) else .{},
+                    .view => |v| if (v == .half_page or v == .align_cursor) dispatch.forView(id) else .{},
                     .selections => |s| if (s == .move and (s.move.motion == .visual_up or s.move.motion == .visual_down)) dispatch.forView(id) else .{},
                     else => .{},
                 };

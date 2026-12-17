@@ -191,6 +191,10 @@ pub const View = struct {
                     const viewport = context.viewport orelse return error.LayoutUnavailable;
                     try viewport.halfPage(self, direction, times);
                 },
+                .align_cursor => |alignment| {
+                    const viewport = context.viewport orelse return error.LayoutUnavailable;
+                    try viewport.alignCursor(self, alignment);
+                },
                 .dismiss_matches => self.show_matches = false,
                 .enter_mode => |mode| self.enterMode(mode),
                 .checkpoint => if (self.mode == .insert) {
@@ -605,7 +609,7 @@ test "View cancels a count or prefix on an unbound key" {
     // A count then Esc, or an unbound key: the next move is one.
     try press(&view, "3<esc>l");
     try expectSelections(&view, &.{.{ .anchor = 2, .head = 3 }});
-    try press(&view, "3zl");
+    try press(&view, "3Ql");
     try expectSelections(&view, &.{.{ .anchor = 3, .head = 4 }});
     // `0` doesn't start a count, but continues one.
     try press(&view, "0l");
@@ -1398,7 +1402,7 @@ test "View keeps a chosen register through a count" {
     try std.testing.expectEqual(null, view.register);
     try std.testing.expectEqual(null, view.count);
     // An unbound key still clears a chosen register.
-    try press(&view, "\"az");
+    try press(&view, "\"aQ");
     try std.testing.expectEqual(null, view.register);
 }
 
