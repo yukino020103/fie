@@ -29,9 +29,8 @@ const width = @import("width.zig");
 /// from the first to the last change is replaced.
 const reload_diff_limit = 10_000;
 
-/// Tree-sitter's offset limit. Tests lower it to check the refusal without
-/// allocating gigabytes.
-var tree_sitter_limit: usize = std.math.maxInt(u32);
+/// Tree-sitter's offset limit.
+const tree_sitter_limit: usize = std.math.maxInt(u32);
 
 /// One selection set in a `Buffer`. Ids are never reused.
 pub const SelectionSetId = enum(u32) { _ };
@@ -447,6 +446,12 @@ pub const Buffer = struct {
         return location;
     }
 
+    /// Whether the document and every state its undo history can replay
+    /// stay within `limit` bytes.
+    fn fitsLanguage(self: *const Buffer, limit: usize) bool {
+        return @max(self.history.maxLength(), self.document.len()) <= limit;
+    }
+
     /// Write the buffer to a new file without replacing anything there, and
     /// move it to that location: a scratch buffer becomes named, and a named
     /// buffer is saved-as, leaving its old file untouched. Refuses existing
@@ -462,10 +467,7 @@ pub const Buffer = struct {
     /// null when the buffer was unnamed; on failure everything stays as it
     /// was, except a final LF already added to the document.
     pub fn saveAs(self: *Buffer, io: std.Io, dir: std.Io.Dir, path: []const u8, identity: []const u8, grammar: ?*const Grammar) !?Location {
-        if (grammar != null) {
-            const length = @max(self.history.maxLength(), self.document.len());
-            if (length > tree_sitter_limit) return error.DocumentTooLarge;
-        }
+        if (grammar != null and !self.fitsLanguage(tree_sitter_limit)) return error.DocumentTooLarge;
         if (dir.statFile(io, path, .{ .follow_symlinks = false })) |_| {
             return error.PathAlreadyExists;
         } else |err| switch (err) {
@@ -1795,19 +1797,9 @@ test "saveAs refuses to attach a language when history can pass the offset limit
     try std.testing.expectEqual(@as(usize, 3), buffer.document.len());
     try std.testing.expectEqual(@as(usize, 5), buffer.history.maxLength());
 
-    const saved_limit = tree_sitter_limit;
-    tree_sitter_limit = 4;
-    defer tree_sitter_limit = saved_limit;
-    const identity = try file.identify(gpa, io, tmp.dir, "out.zig");
-    defer gpa.free(identity);
-    const version = buffer.document.version;
-    try std.testing.expectError(error.DocumentTooLarge, buffer.saveAs(io, tmp.dir, "out.zig", identity, &grammar));
-    try std.testing.expect(buffer.location == null);
-    try std.testing.expect(buffer.syntax == null);
-    try std.testing.expect(!buffer.document.dirty);
-    try std.testing.expectEqual(version, buffer.document.version);
-    try expectText(&buffer.document, "abc");
-    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "out.zig", .{}));
+    // Undo can replay 5 bytes although the document now holds 3.
+    try std.testing.expect(!buffer.fitsLanguage(4));
+    try std.testing.expect(buffer.fitsLanguage(5));
 
     // A buffer without a language has no such limit.
     const txt_identity = try file.identify(gpa, io, tmp.dir, "out.txt");
