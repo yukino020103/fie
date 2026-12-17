@@ -104,6 +104,12 @@ terminal, dispatches events and reveals the cursor before drawing.
 - Key presses become [fie keys](../src/key.zig). Text containing several
   Unicode scalars and bracketed pastes arrive separately from key bindings.
   The application consumes borrowed text before asking for the next event.
+- On POSIX a bracketed paste reaches the application as one event however
+  it was split: Vaxis hands over a paste longer than its 16 MiB
+  `paste_limit` in pieces, and the [decoder](../src/tui/terminal.zig)
+  joins them, so CRLF stripping, UTF-8 validation and the edit see the
+  whole paste. If joining runs out of memory, the whole paste is skipped
+  as a discard. On Windows such pieces still arrive as separate pastes.
 - On POSIX, when Kitty keyboard disambiguation is active, Esc sends its
   own complete sequence. A lone escape byte starts an unfinished sequence.
   With traditional encoding, fie waits up to 25 ms for more input before

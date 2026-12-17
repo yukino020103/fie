@@ -1443,6 +1443,54 @@ test "a discard notice does not mask a later picker error" {
     try std.testing.expect(app.message == null);
 }
 
+test "a multi-line paste is one edit in every mode" {
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "note", .data = "ab\n" });
+    var editor = fie.editor.Editor.init(gpa, std.testing.io, tmp.dir, &fie.keymap.default);
+    defer editor.deinit();
+    _ = try editor.open("note");
+    var app = try App.init(&editor);
+    defer app.deinit();
+    const view = editor.view(editor.focused.?);
+    const Selection = fie.selection.Selection;
+    const Check = struct {
+        fn text(v: *fie.view.View, expected: []const u8) !void {
+            const doc = &v.buffer.document;
+            const got = try doc.slice(.{ .start = 0, .end = doc.len() }, std.testing.allocator);
+            defer std.testing.allocator.free(got);
+            try std.testing.expectEqualStrings(expected, got);
+        }
+    };
+    const paste = "\u{e9}\r\nz";
+
+    // Normal mode: after the selection, selecting the pasted text.
+    try std.testing.expect(!try app.dispatch(.{ .paste = paste }));
+    try Check.text(view, "a\u{e9}\nzb\n");
+    try std.testing.expectEqual(Selection{ .anchor = 1, .head = 5 }, view.selectionSet().items.items[0]);
+    try press(&app, .char('u'));
+    try Check.text(view, "ab\n");
+
+    // Select mode: replaces the selection, selects the paste, back to normal.
+    try press(&app, .char('v'));
+    try std.testing.expect(!try app.dispatch(.{ .paste = paste }));
+    try Check.text(view, "\u{e9}\nzb\n");
+    try std.testing.expectEqual(Selection{ .anchor = 0, .head = 4 }, view.selectionSet().items.items[0]);
+    try std.testing.expectEqual(fie.view.Mode.normal, view.mode);
+    try press(&app, .char('u'));
+    try Check.text(view, "ab\n");
+
+    // Insert mode: types at the cursor, which stays after the paste.
+    try press(&app, .char('i'));
+    try std.testing.expect(!try app.dispatch(.{ .paste = paste }));
+    try Check.text(view, "\u{e9}\nzab\n");
+    try std.testing.expectEqual(4, view.selectionSet().items.items[0].cursor(&view.buffer.document));
+    try press(&app, .{ .code = .escape });
+    try press(&app, .char('u'));
+    try Check.text(view, "ab\n");
+}
+
 test "terminal paste respects mode, preserves registers, and writes normalized literal content" {
     const gpa = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});

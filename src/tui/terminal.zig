@@ -116,6 +116,8 @@ const Decoder = struct {
     esc_at: ?usize = null,
     clean_end: usize = 0,
     scan_examined: usize = 0,
+    /// Pieces of a paste that Vaxis delivered before its end marker.
+    paste_text: std.ArrayList(u8) = .empty,
 
     fn init(allocator: std.mem.Allocator, cursor_position_requests: ?*vaxis.Parser.CursorPositionRequests) Decoder {
         return .{
@@ -126,12 +128,41 @@ const Decoder = struct {
 
     fn deinit(self: *Decoder) void {
         self.parser.deinit();
+        self.paste_text.deinit(self.allocator);
     }
 
     fn resetParser(self: *Decoder) void {
+        self.paste_text.clearAndFree(self.allocator);
         const requests = self.parser.cursor_position_requests;
         self.parser.deinit();
         self.parser = .{ .cursor_position_requests = requests };
+    }
+
+    /// Vaxis splits a paste longer than its `paste_limit` into pieces. Join
+    /// them so the editor applies one paste as one edit. Takes ownership of
+    /// `piece`, which the parser allocated with `allocator`. If joining runs
+    /// out of memory, the paste is reported as discarded and skipped to its end.
+    fn joinPaste(self: *Decoder, sink: anytype, piece: []const u8) !void {
+        const more = self.parser.paste != null;
+        if (self.paste_text.capacity == 0) {
+            if (!more) return sink.emit(.{ .paste = piece });
+            // The parser handed over this allocation; reuse it.
+            self.paste_text = .fromOwnedSlice(@constCast(piece));
+            return;
+        }
+        joined: {
+            defer self.allocator.free(piece);
+            self.paste_text.appendSlice(self.allocator, piece) catch break :joined;
+            if (more) return;
+            const text = self.paste_text.toOwnedSlice(self.allocator) catch break :joined;
+            return sink.emit(.{ .paste = text });
+        }
+        self.paste_text.clearAndFree(self.allocator);
+        if (more) {
+            self.resetParser();
+            self.discard = .paste;
+        }
+        try sink.discarded();
     }
 
     /// Report a parser rejection and skip `len` bytes without parsing them.
@@ -198,8 +229,10 @@ const Decoder = struct {
                     awaiting = input.len == 1;
                     break :scan;
                 }
-                if (result.event) |event| try sink.emit(event);
                 pos += result.n;
+                if (result.event) |event| {
+                    if (event == .paste) try self.joinPaste(sink, event.paste) else try sink.emit(event);
+                }
                 continue;
             }
             if (input[0] != 0x1b) {
@@ -801,14 +834,22 @@ const TestSink = struct {
     gpa: std.mem.Allocator,
     keys: std.ArrayList(Key) = .empty,
     text: std.ArrayList(u8) = .empty,
+    /// Owned paste texts, allocated with `gpa`.
+    pastes: std.ArrayList([]const u8) = .empty,
     discards: usize = 0,
 
     fn deinit(self: *TestSink) void {
         self.keys.deinit(self.gpa);
         self.text.deinit(self.gpa);
+        for (self.pastes.items) |text| self.gpa.free(text);
+        self.pastes.deinit(self.gpa);
     }
 
     fn emit(self: *TestSink, event: vaxis.Event) !void {
+        if (event == .paste) {
+            errdefer self.gpa.free(event.paste);
+            return self.pastes.append(self.gpa, event.paste);
+        }
         if (event != .key_press) return;
         const translated = translate(event.key_press) orelse return;
         switch (translated) {
@@ -1122,6 +1163,49 @@ test "parser allocation failure resets state and later keys work" {
 
     try expectKeys(&sink, &.{Key.char('x')});
     try std.testing.expectEqual(@as(usize, 1), sink.discards);
+}
+
+/// Feed a paste Vaxis splits into four-byte pieces, one byte per read so a
+/// CRLF and a two-byte scalar straddle reads and piece boundaries.
+fn feedSplitPaste(decoder: *Decoder, sink: *TestSink) !void {
+    decoder.parser.paste_limit = 4;
+    _ = try decoder.feed("\x1b[200~", sink, false);
+    for ("abc\u{e9}\r\nxyz\r\n") |byte| _ = try decoder.feed(&.{byte}, sink, false);
+    _ = try decoder.feed("\x1b[201~j", sink, false);
+}
+
+test "a paste Vaxis splits into pieces arrives as one paste" {
+    const gpa = std.testing.allocator;
+    var decoder = Decoder.init(gpa, null);
+    defer decoder.deinit();
+    var sink: TestSink = .{ .gpa = gpa };
+    defer sink.deinit();
+    try feedSplitPaste(&decoder, &sink);
+    try std.testing.expectEqual(1, sink.pastes.items.len);
+    try std.testing.expectEqualStrings("abc\u{e9}\r\nxyz\r\n", sink.pastes.items[0]);
+    try expectKeys(&sink, &.{Key.char('j')});
+    try std.testing.expectEqual(0, sink.discards);
+}
+
+test "running out of memory while joining a paste discards all of it" {
+    const gpa = std.testing.allocator;
+    var index: usize = 0;
+    while (true) : (index += 1) {
+        var failing = std.testing.FailingAllocator.init(gpa, .{ .fail_index = index });
+        var decoder = Decoder.init(failing.allocator(), null);
+        defer decoder.deinit();
+        var sink: TestSink = .{ .gpa = gpa };
+        defer sink.deinit();
+        try feedSplitPaste(&decoder, &sink);
+        try expectKeys(&sink, &.{Key.char('j')});
+        if (!failing.has_induced_failure) {
+            try std.testing.expectEqual(1, sink.pastes.items.len);
+            break;
+        }
+        // Never a partial paste, and never its tail as keys.
+        try std.testing.expectEqual(0, sink.pastes.items.len);
+        try std.testing.expectEqual(1, sink.discards);
+    }
 }
 
 test "ground ESC scan examines each ASCII byte at most once per chunk" {

@@ -25,7 +25,7 @@ Proposed order, highest priority first. Items marked **Measure**, **Verify** or
   without exiting or interpreting discarded bytes as commands. Check that the
   next valid key works and unsaved edits survive. Distinguish transient read
   errors from a disconnected terminal.
-- [ ] Treat one bracketed paste as one [editing operation](src/view.zig), even
+- [x] Treat one bracketed paste as one [editing operation](src/view.zig), even
   when Vaxis splits it. Test UTF-8 and CRLF across chunk boundaries, all three
   modes, selection placement, undo and [prompt input](src/tui/app.zig).
 - [ ] Reject invalid pasted text without closing a [prompt or picker](src/tui/app.zig)
