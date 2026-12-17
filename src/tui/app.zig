@@ -12,6 +12,7 @@ const Session = @import("search.zig").Session;
 const Overlay = @import("renderer.zig").Overlay;
 
 const discard_notice = "Ignored a malformed terminal sequence.";
+const invalid_paste_notice = "Ignored pasted text that is not valid UTF-8.";
 
 const ViewId = fie.editor.ViewId;
 const BufferId = fie.editor.BufferId;
@@ -73,7 +74,8 @@ pub fn run(process: std.process.Init, editor: *fie.editor.Editor) !void {
         const overlay = app.overlay();
         const picker_focus = app.focus == .picker or app.focus == .file_picker;
         if (picker_focus and event != .resize) {
-            renderer.drawBottom(screen, if (event == .input_discarded) app.message else null, null);
+            const notice = if (app.message) |message| if (message == .notice) message else null else null;
+            renderer.drawBottom(screen, notice, null);
         } else if (screen.height >= 3 and app.bottom_only) {
             renderer.drawBottom(screen, app.message, overlay.prompt);
         } else {
@@ -245,7 +247,14 @@ const App = struct {
         self.bottom_only = true;
         switch (event) {
             .resize, .background, .input_discarded => unreachable,
-            .text, .paste => |text| try self.prompt.insert(self.editor.gpa, text),
+            // Invalid text changes nothing, so the overlay keeps its state.
+            .text, .paste => |text| self.prompt.insert(self.editor.gpa, text) catch |err| switch (err) {
+                error.InvalidUtf8 => {
+                    self.message = .{ .notice = invalid_paste_notice };
+                    return false;
+                },
+                else => return err,
+            },
             .key => |key| switch (try self.prompt.handle(self.editor.gpa, self.editor.keymap, key)) {
                 .editing => {},
                 .cancel => {
@@ -361,7 +370,11 @@ const App = struct {
             },
             .text, .paste => |text| {
                 if (event == .paste or view.mode == .insert) {
-                    if (!std.unicode.utf8ValidateSlice(text)) return error.InvalidUtf8;
+                    if (!std.unicode.utf8ValidateSlice(text)) {
+                        self.message = .{ .notice = invalid_paste_notice };
+                        self.bottom_only = true;
+                        return false;
+                    }
                     if (std.mem.indexOf(u8, text, "\r\n") != null) {
                         const copy = try self.editor.gpa.dupe(u8, text);
                         defer self.editor.gpa.free(copy);
@@ -1416,6 +1429,89 @@ test "discarded input reports a message without cancelling a prompt or typing" {
     app.message = .{ .info = "kept" };
     try press(&app, .char('w'));
     try std.testing.expectEqualStrings("kept", app.message.?.info);
+}
+
+test "invalid pasted text leaves every prompt, picker and the document as they were" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io, ".git", .default_dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "cat\ncar\ncab\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "b.txt", .data = "b" });
+    var editor = fie.editor.Editor.init(gpa, io, tmp.dir, &fie.keymap.default);
+    defer editor.deinit();
+    _ = try editor.open("b.txt");
+    _ = try editor.open("a.txt");
+    var progress: PickerProgress = .{};
+    var app = try App.init(&editor);
+    defer app.deinit();
+    app.background_notify = progress.notify();
+    try std.testing.expect(!try app.dispatch(.{ .resize = .{ .width = 80, .height = 24 } }));
+    const view = editor.view(editor.focused.?);
+    const invalid: terminal.Event = .{ .paste = "ok\xff" };
+    const Check = struct {
+        fn rejected(a: *App, text: []const u8, cursor: usize) !void {
+            try std.testing.expect(!try a.dispatch(.{ .paste = "ok\xff" }));
+            try std.testing.expectEqualStrings(invalid_paste_notice, a.message.?.notice);
+            try std.testing.expectEqualStrings(text, a.prompt.text.items);
+            try std.testing.expectEqual(cursor, a.prompt.cursor);
+        }
+    };
+
+    // Command prompt: still open; the next key edits at the kept cursor.
+    for (":wq") |c| try press(&app, .char(c));
+    try press(&app, .{ .code = .left });
+    try Check.rejected(&app, "wq", 1);
+    try std.testing.expect(app.focus == .command);
+    try press(&app, .char('a'));
+    try std.testing.expectEqualStrings("waq", app.prompt.text.items);
+    try std.testing.expect(app.message == null);
+    try press(&app, .ctrlChar('['));
+
+    // Search: the preview selections and scroll anchor stay.
+    for ("/car") |c| try press(&app, .char(c));
+    const preview = app.focus.search.preview.items.items[0];
+    const top = view.buffer.anchor(app.viewport().anchor);
+    try Check.rejected(&app, "car", 3);
+    try std.testing.expect(app.focus == .search);
+    try std.testing.expectEqual(preview, app.focus.search.preview.items.items[0]);
+    try std.testing.expectEqual(top, view.buffer.anchor(app.viewport().anchor));
+    try press(&app, .ctrlChar('['));
+
+    // Buffer picker: query and the selected candidate stay.
+    for (" b") |c| try press(&app, .char(c));
+    try press(&app, .char('.'));
+    try press(&app, .ctrlChar('n'));
+    const chosen = app.focus.picker.current().?;
+    try Check.rejected(&app, ".", 1);
+    try std.testing.expect(app.focus == .picker);
+    try std.testing.expectEqual(chosen, app.focus.picker.current().?);
+    try press(&app, .ctrlChar('['));
+
+    // File picker: query and the selected path stay.
+    for (" f") |c| try press(&app, .char(c));
+    try progress.finish(&app);
+    try press(&app, .char('t'));
+    try press(&app, .ctrlChar('n'));
+    const path = try gpa.dupe(u8, app.focus.file_picker.current().?);
+    defer gpa.free(path);
+    try Check.rejected(&app, "t", 1);
+    try std.testing.expect(app.focus == .file_picker);
+    try std.testing.expectEqualStrings(path, app.focus.file_picker.current().?);
+    try press(&app, .ctrlChar('['));
+
+    // Document: nothing is inserted in normal or insert mode.
+    const selection = view.selectionSet().items.items[0];
+    try std.testing.expect(!try app.dispatch(invalid));
+    try std.testing.expectEqualStrings(invalid_paste_notice, app.message.?.notice);
+    try std.testing.expectEqual(selection, view.selectionSet().items.items[0]);
+    try press(&app, .char('i'));
+    const cursor = view.selectionSet().items.items[0];
+    try std.testing.expect(!try app.dispatch(invalid));
+    try std.testing.expectEqual(fie.view.Mode.insert, view.mode);
+    try std.testing.expectEqual(cursor, view.selectionSet().items.items[0]);
+    try std.testing.expect(!view.buffer.document.dirty);
 }
 
 test "a discard notice does not mask a later picker error" {

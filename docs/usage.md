@@ -76,7 +76,9 @@ See the [keymap](../src/keymap.zig) for all default bindings.
 - A bracketed terminal paste is literal text, not keystrokes. It inserts
   at each cursor in insert mode, goes after each selection in normal mode,
   and replaces selections in select mode. It leaves registers alone.
-  Pasting into the prompt doesn't run a command.
+  Pasting into the prompt doesn't run a command. Pasted text that is not
+  valid UTF-8 is ignored with a notice; the document, and any open prompt,
+  search or picker with its query, cursor and selection, stay as they were.
 
 See [Registers](buffers.md#registers) for yank, delete, paste and replace.
 

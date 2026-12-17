@@ -28,7 +28,7 @@ Proposed order, highest priority first. Items marked **Measure**, **Verify** or
 - [x] Treat one bracketed paste as one [editing operation](src/view.zig), even
   when Vaxis splits it. Test UTF-8 and CRLF across chunk boundaries, all three
   modes, selection placement, undo and [prompt input](src/tui/app.zig).
-- [ ] Reject invalid pasted text without closing a [prompt or picker](src/tui/app.zig)
+- [x] Reject invalid pasted text without closing a [prompt or picker](src/tui/app.zig)
   or losing the existing query, cursor and selection.
 - [ ] Bound [counted paste and replace](src/view.zig) work for empty register
   values. Check saturated counts and reject oversized results before copying.

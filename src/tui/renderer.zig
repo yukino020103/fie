@@ -410,10 +410,15 @@ pub const Renderer = struct {
                 const text = switch (msg) {
                     .info, .err, .notice => |text| text,
                 };
-                // Prefer an editable prompt on narrow screens.
-                const short: []const u8 = if (p.prefix == ':') "Name required" else if (msg == .err) "No match" else "Wrapped";
+                // Prefer an editable prompt on narrow screens. A notice has
+                // no short form; it is dropped instead.
+                const short: []const u8 = switch (msg) {
+                    .notice => "",
+                    .err => if (p.prefix == ':') "Name required" else "No match",
+                    .info => if (p.prefix == ':') "Name required" else "Wrapped",
+                };
                 const feedback = if (text.len + 8 <= available) text else short;
-                if (feedback.len + 4 <= available) {
+                if (feedback.len != 0 and feedback.len + 4 <= available) {
                     available -= feedback.len;
                     label(cells[available..], feedback, styles.role(if (msg == .err) .error_message else .status_line));
                     available -= 1;
@@ -1633,6 +1638,11 @@ test "Zig syntax survives selection, soft wrap, clipping, edits and history" {
     try std.testing.expectEqual(green, second[6].style.fg.rgb);
     renderer.drawBottom(&screen, null, null);
     try std.testing.expectEqualStrings(" ", bottom[0].char.grapheme);
+    // A notice too long to fit beside the prompt is dropped, not replaced
+    // by another message's short form.
+    renderer.drawBottom(&screen, .{ .notice = "Ignored pasted text that is not valid UTF-8." }, &prompt);
+    try std.testing.expectEqualStrings("q", bottom[4].char.grapheme);
+    for (bottom[6..]) |cell| try std.testing.expectEqualStrings(" ", cell.char.grapheme);
 
     buf.setAnchor(vp.anchor, 14);
     try renderer.draw(frame.allocator(), testWindow(&screen), &view, &vp, "a.zig", null, .{});
