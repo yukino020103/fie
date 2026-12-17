@@ -13,7 +13,7 @@ const Prompt = input.Prompt;
 const Picker = @import("picker.zig").Picker;
 const FilePicker = @import("file_picker.zig").FilePicker;
 
-pub const Message = union(enum) { info: []const u8, err: []const u8 };
+pub const Message = union(enum) { info: []const u8, err: []const u8, notice: []const u8 };
 
 pub const Overlay = struct {
     prompt: ?*const Prompt = null,
@@ -408,7 +408,7 @@ pub const Renderer = struct {
             var available = cells.len;
             if (message) |msg| {
                 const text = switch (msg) {
-                    .info, .err => |text| text,
+                    .info, .err, .notice => |text| text,
                 };
                 // Prefer an editable prompt on narrow screens.
                 const short: []const u8 = if (p.prefix == ':') "Name required" else if (msg == .err) "No match" else "Wrapped";
@@ -421,7 +421,7 @@ pub const Renderer = struct {
             }
             drawPrompt(cells[0..available], p, styles);
         } else if (message) |msg| switch (msg) {
-            .info => |text| label(cells, text, styles.role(.status_line)),
+            .info, .notice => |text| label(cells, text, styles.role(.status_line)),
             .err => |text| label(cells, text, styles.role(.error_message)),
         };
     }

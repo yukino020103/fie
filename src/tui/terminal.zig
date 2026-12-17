@@ -11,6 +11,7 @@ const Input = union(enum) {
     winsize: vaxis.Winsize,
     paste: []const u8,
     background: void,
+    input_discarded: void,
 };
 
 const WakeState = enum { idle, pending };
@@ -24,6 +25,402 @@ pub const Event = union(enum) {
     paste: []const u8,
     /// Background state changed. This is an internal redraw opportunity.
     background: void,
+    /// An oversized or malformed sequence was skipped.
+    input_discarded: void,
+};
+
+const DiscardKind = enum { csi, string, osc, paste };
+
+const Frame = union(enum) {
+    /// More bytes are needed; the sequence cannot fill the buffer.
+    wait,
+    /// More bytes are needed for a CSI or string that can fill the buffer.
+    incomplete: DiscardKind,
+    /// A malformed or aborted unit to skip without parsing.
+    discard: usize,
+    /// A complete unit to parse; `pass` may include one lookahead byte.
+    unit: struct { len: usize, pass: usize },
+};
+
+fn whole(len: usize) Frame {
+    return .{ .unit = .{ .len = len, .pass = len } };
+}
+
+fn frameCsi(input: []const u8) Frame {
+    var ignore = false;
+    var i: usize = 2;
+    while (i < input.len) : (i += 1) {
+        const b = input[i];
+        if (b == 0x1b) return .{ .discard = i };
+        if (b == 0x18 or b == 0x1a) return .{ .discard = i + 1 };
+        if (b >= 0x40 and b <= 0x7e)
+            return if (ignore) .{ .discard = i + 1 } else whole(i + 1);
+        if (b >= 0x20 and b <= 0x3f) continue;
+        ignore = true;
+    }
+    return .{ .incomplete = .csi };
+}
+
+fn frameString(input: []const u8, kind: DiscardKind) Frame {
+    var i: usize = 2;
+    while (i < input.len) : (i += 1) {
+        const b = input[i];
+        if (kind == .osc and b == 0x07) return whole(i + 1);
+        if (b == 0x18 or b == 0x1a) return .{ .discard = i + 1 };
+        if (b == 0x1b) {
+            if (i + 1 >= input.len) return .{ .incomplete = kind };
+            if (input[i + 1] == '\\') return whole(i + 2);
+            return .{ .discard = i };
+        }
+    }
+    return .{ .incomplete = kind };
+}
+
+/// Frame one escape unit starting at `input[0]` (ESC) by VT500 rules.
+fn frameEscape(input: []const u8) Frame {
+    std.debug.assert(input.len >= 2 and input[0] == 0x1b);
+    return switch (input[1]) {
+        '[' => frameCsi(input),
+        ']' => frameString(input, .osc),
+        'P', 'X', '^', '_' => frameString(input, .string),
+        'O' => if (input.len < 3) .wait else switch (input[2]) {
+            // Another sequence or a cancel interrupts it, as in CSI.
+            0x1b => .{ .discard = 2 },
+            0x18, 0x1a => .{ .discard = 3 },
+            else => whole(3),
+        },
+        // Wait to tell Alt-Esc from an alt-prefixed CSI or SS3.
+        0x1b => if (input.len == 2) .wait else if (input[2] == '[' or input[2] == 'O')
+            switch (frameEscape(input[1..])) {
+                .wait => .wait,
+                .incomplete => |kind| .{ .incomplete = kind },
+                .discard => |len| .{ .discard = len + 1 },
+                .unit => |u| .{ .unit = .{ .len = u.len + 1, .pass = u.pass + 1 } },
+            }
+        else
+            whole(2),
+        else => whole(2),
+    };
+}
+
+/// Turns terminal bytes into Vaxis events while framing escape units,
+/// buffering incomplete ones and skipping oversized or malformed ones.
+const Decoder = struct {
+    parser: vaxis.Parser,
+    allocator: std.mem.Allocator,
+    bytes: [4096]u8 = undefined,
+    pending: usize = 0,
+    discard: ?DiscardKind = null,
+    /// Cached position in `bytes` of the next ESC after the current ground
+    /// key, or null when `bytes[pos + 1..clean_end]` is known ESC-free.
+    esc_at: ?usize = null,
+    clean_end: usize = 0,
+    scan_examined: usize = 0,
+
+    fn init(allocator: std.mem.Allocator, cursor_position_requests: ?*vaxis.Parser.CursorPositionRequests) Decoder {
+        return .{
+            .parser = .{ .cursor_position_requests = cursor_position_requests },
+            .allocator = allocator,
+        };
+    }
+
+    fn deinit(self: *Decoder) void {
+        self.parser.deinit();
+    }
+
+    fn resetParser(self: *Decoder) void {
+        const requests = self.parser.cursor_position_requests;
+        self.parser.deinit();
+        self.parser = .{ .cursor_position_requests = requests };
+    }
+
+    /// Report a parser rejection and skip `len` bytes without parsing them.
+    fn reject(self: *Decoder, sink: anytype, pos: *usize, len: usize) !void {
+        self.resetParser();
+        try sink.discarded();
+        pos.* += len;
+    }
+
+    /// Feed a chunk to `sink`, which must provide `emit(vaxis.Event)` and
+    /// `discarded()`. Event text borrows `bytes` only until `emit` returns.
+    /// A trailing lone ESC stays pending when `hold_escape` is true or more
+    /// of the chunk remains, so the caller can poll for continuation bytes.
+    /// Feeding an empty chunk with `hold_escape` false is a poll timeout: a
+    /// pending ESC ends a discard and becomes an Esc key press.
+    /// Returns whether the next byte or a poll timeout can complete a
+    /// pending escape unit.
+    fn feed(self: *Decoder, chunk: []const u8, sink: anytype, hold_escape: bool) !bool {
+        const timed_out = chunk.len == 0 and !hold_escape;
+        var rest = chunk;
+        while (true) {
+            if (rest.len != 0) {
+                const space = self.bytes.len - self.pending;
+                if (space == 0) {
+                    _ = try self.process(sink, true, timed_out);
+                    continue;
+                }
+                const n = @min(space, rest.len);
+                @memcpy(self.bytes[self.pending..][0..n], rest[0..n]);
+                self.pending += n;
+                rest = rest[n..];
+            }
+            const awaiting = try self.process(sink, hold_escape or rest.len != 0, timed_out);
+            if (rest.len == 0) return awaiting;
+        }
+    }
+
+    /// Parse pending input, returning whether the next byte or the poll
+    /// timeout can complete a pending escape unit.
+    fn process(self: *Decoder, sink: anytype, hold_escape: bool, timed_out: bool) !bool {
+        var pos: usize = 0;
+        var awaiting = false;
+        scan: while (pos < self.pending) {
+            if (self.discard != null) {
+                const before = pos;
+                pos = self.scanDiscard(pos, timed_out);
+                if (self.discard != null and pos == before) {
+                    awaiting = self.discard.? != .paste and self.pending - pos == 1;
+                    break :scan;
+                }
+                continue;
+            }
+            const input = self.bytes[pos..self.pending];
+            if (self.parser.paste != null) {
+                const result = self.parser.parse(input, self.allocator) catch {
+                    // A failing paste leaves its body still to come; skip it
+                    // to its end rather than type it.
+                    self.resetParser();
+                    try sink.discarded();
+                    self.discard = .paste;
+                    continue;
+                };
+                if (result.n == 0) {
+                    awaiting = input.len == 1;
+                    break :scan;
+                }
+                if (result.event) |event| try sink.emit(event);
+                pos += result.n;
+                continue;
+            }
+            if (input[0] != 0x1b) {
+                const end: usize = blk: {
+                    if (self.esc_at) |at| {
+                        if (at >= pos + 1) break :blk at - pos + 1;
+                        self.esc_at = null;
+                    }
+                    var i = @max(pos + 1, self.clean_end);
+                    var found: ?usize = null;
+                    while (i < self.pending) : (i += 1) {
+                        if (builtin.is_test) self.scan_examined += 1;
+                        if (self.bytes[i] == 0x1b) {
+                            found = i;
+                            break;
+                        }
+                    }
+                    if (found) |at| {
+                        self.esc_at = at;
+                        self.clean_end = at;
+                        break :blk at - pos + 1;
+                    }
+                    self.clean_end = self.pending;
+                    break :blk input.len;
+                };
+                const result = self.parser.parse(input[0..end], self.allocator) catch {
+                    try self.reject(sink, &pos, 1);
+                    continue;
+                };
+                if (result.n == 0) {
+                    if (input.len == self.bytes.len) {
+                        try self.reject(sink, &pos, 1);
+                        continue;
+                    }
+                    awaiting = false;
+                    break :scan;
+                }
+                if (result.event) |event| try sink.emit(event);
+                pos += result.n;
+                continue;
+            }
+            if (input.len == 1) {
+                if (hold_escape) {
+                    awaiting = true;
+                    break :scan;
+                }
+                const result = self.parser.parse(input, self.allocator) catch {
+                    try self.reject(sink, &pos, 1);
+                    continue;
+                };
+                if (result.event) |event| try sink.emit(event);
+                pos += result.n;
+                continue;
+            }
+            if (input[1] >= 0x80) {
+                const result = self.parser.parse(input, self.allocator) catch {
+                    try self.reject(sink, &pos, 1);
+                    continue;
+                };
+                if (result.n == 0) {
+                    if (!timed_out) {
+                        awaiting = true;
+                        break :scan;
+                    }
+                    try self.reject(sink, &pos, 2);
+                    continue;
+                }
+                if (result.event) |event| try sink.emit(event);
+                pos += result.n;
+                continue;
+            }
+            const frame: Frame = switch (frameEscape(input)) {
+                .wait => frame_wait: {
+                    if (!timed_out) {
+                        awaiting = true;
+                        break :scan;
+                    }
+                    // After the timeout, ESC and its next byte are an Alt
+                    // key. Vaxis would keep waiting for SS3's last byte.
+                    if (input[1] == 'O') {
+                        try sink.emit(.{ .key_press = .{ .codepoint = 'O', .mods = .{ .alt = true } } });
+                        pos += 2;
+                        continue;
+                    }
+                    break :frame_wait whole(2);
+                },
+                else => |frame| frame,
+            };
+            switch (frame) {
+                .wait => unreachable,
+                .incomplete => |kind| {
+                    if (input.len != self.bytes.len) {
+                        awaiting = false;
+                        break :scan;
+                    }
+                    self.discard = kind;
+                    try sink.discarded();
+                    if ((kind == .osc or kind == .string) and input[input.len - 1] == 0x1b) {
+                        pos = self.pending - 1;
+                    } else {
+                        pos = self.pending;
+                    }
+                    continue;
+                },
+                .discard => |len| {
+                    try sink.discarded();
+                    pos += len;
+                    continue;
+                },
+                .unit => |u| {
+                    const result = self.parser.parse(input[0..u.pass], self.allocator) catch {
+                        try self.reject(sink, &pos, u.len);
+                        continue;
+                    };
+                    if (result.n != u.len) {
+                        try self.reject(sink, &pos, u.len);
+                        continue;
+                    }
+                    if (result.event) |event| try sink.emit(event);
+                    pos += u.len;
+                    continue;
+                },
+            }
+        }
+        const remaining = self.pending - pos;
+        if (pos != 0) {
+            if (remaining != 0) std.mem.copyForwards(u8, self.bytes[0..remaining], self.bytes[pos..self.pending]);
+            self.pending = remaining;
+            if (self.esc_at) |at| self.esc_at = if (at >= pos) at - pos else null;
+            self.clean_end = if (self.clean_end > pos) self.clean_end - pos else 0;
+        }
+        return awaiting;
+    }
+
+    /// Skip the rest of a discarded sequence from `pos`. A trailing ESC stays
+    /// pending so the next chunk can complete an ST; on poll timeout it ends
+    /// the discard instead, leaving ESC to be delivered as its own key.
+    fn scanDiscard(self: *Decoder, pos: usize, timed_out: bool) usize {
+        const kind = self.discard.?;
+        var i = pos;
+        if (kind == .paste) {
+            // Only the end marker ends a paste; its body may hold any byte.
+            const end = vaxis.ctlseqs.bp_end;
+            while (std.mem.indexOfScalarPos(u8, self.bytes[0..self.pending], i, 0x1b)) |at| {
+                const available = self.pending - at;
+                if (available < end.len) {
+                    if (std.mem.startsWith(u8, end, self.bytes[at..self.pending])) return at;
+                } else if (std.mem.eql(u8, self.bytes[at..][0..end.len], end)) {
+                    self.discard = null;
+                    return at + end.len;
+                }
+                i = at + 1;
+            }
+            return self.pending;
+        }
+        while (i < self.pending) : (i += 1) {
+            const b = self.bytes[i];
+            if (b == 0x1b) {
+                if (i + 1 >= self.pending) {
+                    if (timed_out) self.discard = null;
+                    return i;
+                }
+                if (self.bytes[i + 1] == '\\') {
+                    self.discard = null;
+                    return i + 2;
+                }
+                self.discard = null;
+                return i;
+            }
+            if (b == 0x18 or b == 0x1a) {
+                self.discard = null;
+                return i + 1;
+            }
+            switch (kind) {
+                .csi => if (b >= 0x40 and b <= 0x7e) {
+                    self.discard = null;
+                    return i + 1;
+                },
+                .osc => if (b == 0x07) {
+                    self.discard = null;
+                    return i + 1;
+                },
+                .string => {},
+                .paste => unreachable,
+            }
+        }
+        return self.pending;
+    }
+};
+
+const ReadAction = enum { retry, cancel, disconnect };
+
+fn classifyReadError(err: anyerror) ReadAction {
+    return switch (err) {
+        error.SystemResources, error.WouldBlock, error.LockViolation => .retry,
+        error.Canceled => .cancel,
+        else => .disconnect,
+    };
+}
+
+const InputSink = struct {
+    term: *Terminal,
+
+    fn emit(self: *InputSink, event: vaxis.Event) !void {
+        const term = self.term;
+        if (event == .key_press) {
+            // Parser text borrows the decoder buffer. Queue keys by value,
+            // copying only text that needs multiple scalars.
+            const translated = term.translateOwned(event.key_press) catch {
+                try self.discarded();
+                return;
+            };
+            const owned = translated orelse return;
+            errdefer if (owned == .text) term.gpa.free(owned.text);
+            try term.loop.postEvent(.{ .translated = owned });
+        } else try vaxis.loop.handleEventGeneric(&term.loop, &term.vx, &term.loop.cache, Input, event, term.gpa);
+    }
+
+    fn discarded(self: *InputSink) !void {
+        try self.term.postDiscard();
+    }
 };
 
 /// The terminal reader only queues input. The caller dispatches events,
@@ -39,6 +436,7 @@ pub const Terminal = struct {
     // Protected by loop.queue.mutex, together with the queue and its wait.
     wake_state: WakeState = .idle,
     wake_after_event: bool = false,
+    discard_queued: bool = false,
 
     /// Keep this object in place until deinit: the reader and resize
     /// handler borrow its fields.
@@ -48,6 +446,7 @@ pub const Terminal = struct {
         self.kitty = .init(false);
         self.wake_state = .idle;
         self.wake_after_event = false;
+        self.discard_queued = false;
         self.tty = try vaxis.Tty.init(process.io, &self.output);
         errdefer self.tty.deinit();
         self.vx = try vaxis.init(process.io, self.gpa, process.environ_map, .{});
@@ -76,49 +475,40 @@ pub const Terminal = struct {
 
     fn readPosix(self: *Terminal) !void {
         try self.loop.postEvent(.{ .winsize = try self.tty.getWinsize() });
-        var parser: vaxis.Parser = .{ .cursor_position_requests = &self.vx.cursor_position_requests };
-        defer parser.deinit();
-        var bytes: [4096]u8 = undefined;
-        var pending: usize = 0;
+        var decoder = Decoder.init(self.gpa, &self.vx.cursor_position_requests);
+        defer decoder.deinit();
+        var sink: InputSink = .{ .term = self };
         while (true) {
             try self.loop.io.checkCancel();
-            if (pending == bytes.len) return error.InputSequenceTooLong;
-            const n = try self.tty.read(bytes[pending..]);
-            if (n == 0) return error.EndOfStream;
-            const end = pending + n;
-            var input: []const u8 = bytes[0..end];
-            while (input.len != 0) {
-                if (input.len == 1 and input[0] == 0x1b) {
-                    // In Kitty mode Esc itself is CSI 27 u. A lone ESC must
-                    // begin a sequence, however late the next byte arrives.
-                    if (self.kitty.load(.acquire)) break;
+            while (decoder.pending == decoder.bytes.len) {
+                _ = try decoder.process(&sink, true, false);
+            }
+            const n = self.tty.read(decoder.bytes[decoder.pending..]) catch |err| switch (classifyReadError(err)) {
+                .retry => {
+                    try self.loop.io.sleep(.fromMilliseconds(50), .awake);
+                    continue;
+                },
+                .cancel => return err,
+                .disconnect => return error.TerminalDisconnected,
+            };
+            if (n == 0) return error.TerminalDisconnected;
+            decoder.pending += n;
+            if (try decoder.process(&sink, true, false)) {
+                // In Kitty mode Esc itself is CSI 27 u. A lone ESC must
+                // begin a sequence, however late the next byte arrives.
+                if (!self.kitty.load(.acquire)) {
                     var fds = [1]std.posix.pollfd{.{
                         .fd = self.tty.fd.handle,
                         .events = std.posix.POLL.IN,
                         .revents = 0,
                     }};
-                    if (try std.posix.poll(&fds, 25) != 0) break;
-                }
-                const result = try parser.parse(input, self.gpa);
-                if (result.n == 0) break;
-                input = input[result.n..];
-                const event = result.event orelse continue;
-                if (event == .key_press) {
-                    // Parser text borrows the read buffer. Queue keys by
-                    // value, copying only text that needs multiple scalars.
-                    const translated = try self.translateOwned(event.key_press) orelse continue;
-                    errdefer if (translated == .text) self.gpa.free(translated.text);
-                    try self.loop.postEvent(.{ .translated = translated });
-                } else {
-                    try vaxis.loop.handleEventGeneric(&self.loop, &self.vx, &self.loop.cache, Input, event, self.gpa);
+                    if (try std.posix.poll(&fds, 25) == 0) _ = try decoder.process(&sink, false, true);
                 }
             }
-            pending = input.len;
-            if (pending != 0) std.mem.copyForwards(u8, bytes[0..pending], input);
         }
     }
 
-    fn translateOwned(self: *Terminal, key: vaxis.Key) !?Event {
+    fn translateOwned(self: *Terminal, key: vaxis.Key) error{OutOfMemory}!?Event {
         const event = translate(key) orelse return null;
         if (event == .text) return .{ .text = try self.gpa.dupe(u8, event.text) };
         return event;
@@ -148,6 +538,26 @@ pub const Terminal = struct {
         queue.not_empty.signal(self.loop.io);
     }
 
+    /// Keep at most one undelivered discard report queued; later discards
+    /// coalesce into it until the consumer takes it.
+    fn postDiscard(self: *Terminal) !void {
+        const queue = &self.loop.queue;
+        const io = self.loop.io;
+        try queue.mutex.lock(io);
+        if (self.discard_queued) {
+            queue.mutex.unlock(io);
+            return;
+        }
+        self.discard_queued = true;
+        queue.mutex.unlock(io);
+        queue.push(.{ .input_discarded = {} }) catch |err| {
+            queue.mutex.lockUncancelable(io);
+            self.discard_queued = false;
+            queue.mutex.unlock(io);
+            return err;
+        };
+    }
+
     pub fn deinit(self: *Terminal) void {
         self.stopInput();
         if (self.borrowed) |text| self.gpa.free(text);
@@ -170,6 +580,7 @@ pub const Terminal = struct {
         }
         while (true) {
             if (queue.drain()) |input| {
+                if (input == .input_discarded) self.discard_queued = false;
                 if (self.wake_state == .pending) self.wake_after_event = true;
                 return input;
             }
@@ -190,7 +601,12 @@ pub const Terminal = struct {
         self.borrowed = null;
         const event: Event = while (true) {
             switch (try self.nextInput()) {
-                .key_press => |key| break try self.translateOwned(key) orelse continue,
+                .key_press => |key| {
+                    const translated = self.translateOwned(key) catch {
+                        break .{ .input_discarded = {} };
+                    } orelse continue;
+                    break translated;
+                },
                 .translated => |key| break key,
                 .winsize => |size| {
                     try self.vx.resize(self.gpa, self.tty.writer(), size);
@@ -198,6 +614,7 @@ pub const Terminal = struct {
                 },
                 .paste => |text| break .{ .paste = text },
                 .background => break .background,
+                .input_discarded => break .{ .input_discarded = {} },
             }
         };
         self.borrowed = switch (event) {
@@ -266,6 +683,7 @@ fn initTestTerminal(self: *Terminal) void {
     self.kitty = .init(false);
     self.wake_state = .idle;
     self.wake_after_event = false;
+    self.discard_queued = false;
     self.loop = .init(std.testing.io, &self.tty, &self.vx);
 }
 
@@ -377,4 +795,380 @@ test "terminal input distinguishes shortcuts, produced characters and non-charac
     try std.testing.expectEqualStrings("e\u{301}", translate(.{ .codepoint = vaxis.Key.multicodepoint, .text = "e\u{301}" }).?.text);
     try std.testing.expect(translate(.{ .codepoint = vaxis.Key.f1 }) == null);
     try std.testing.expect(translate(.{ .codepoint = 'q', .mods = .{ .super = true } }) == null);
+}
+
+const TestSink = struct {
+    gpa: std.mem.Allocator,
+    keys: std.ArrayList(Key) = .empty,
+    text: std.ArrayList(u8) = .empty,
+    discards: usize = 0,
+
+    fn deinit(self: *TestSink) void {
+        self.keys.deinit(self.gpa);
+        self.text.deinit(self.gpa);
+    }
+
+    fn emit(self: *TestSink, event: vaxis.Event) !void {
+        if (event != .key_press) return;
+        const translated = translate(event.key_press) orelse return;
+        switch (translated) {
+            .key => |key| try self.keys.append(self.gpa, key),
+            .text => |value| try self.text.appendSlice(self.gpa, value),
+            else => {},
+        }
+    }
+
+    fn discarded(self: *TestSink) !void {
+        self.discards += 1;
+    }
+};
+
+fn expectKeys(sink: *const TestSink, expected: []const Key) !void {
+    try std.testing.expectEqual(expected.len, sink.keys.items.len);
+    for (expected, sink.keys.items) |want, got| try std.testing.expect(want.eql(got));
+}
+
+test "SS3 and the Alt prefix never expose the tail of the next sequence" {
+    const gpa = std.testing.allocator;
+    var decoder = Decoder.init(gpa, null);
+    defer decoder.deinit();
+    var sink: TestSink = .{ .gpa = gpa };
+    defer sink.deinit();
+
+    // An SS3 interrupted by a CSI: the arrow arrives and `[A` is not typed.
+    _ = try decoder.feed("\x1bO\x1b[A", &sink, false);
+    try expectKeys(&sink, &.{.{ .code = .up }});
+    try std.testing.expectEqual(@as(usize, 1), sink.discards);
+
+    // ESC ESC split from its CSI is Alt-Up, not Alt-Esc then `[A`.
+    sink.keys.clearRetainingCapacity();
+    try std.testing.expect(try decoder.feed("\x1b\x1b", &sink, true));
+    _ = try decoder.feed("[A", &sink, false);
+    try expectKeys(&sink, &.{.{ .code = .up, .alt = true }});
+
+    // With nothing after them, the timeout makes them Alt keys.
+    sink.keys.clearRetainingCapacity();
+    _ = try decoder.feed("\x1b\x1b", &sink, true);
+    _ = try decoder.feed(&.{}, &sink, false);
+    try std.testing.expect(try decoder.feed("\x1bO", &sink, true));
+    _ = try decoder.feed(&.{}, &sink, false);
+    try expectKeys(&sink, &.{ .{ .code = .escape, .alt = true }, .{ .code = .{ .char = 'O' }, .alt = true } });
+    try std.testing.expectEqual(@as(usize, 1), sink.discards);
+}
+
+test "oversized DCS discards across chunks until ST then types keys" {
+    const gpa = std.testing.allocator;
+    var decoder = Decoder.init(gpa, null);
+    defer decoder.deinit();
+    var sink: TestSink = .{ .gpa = gpa };
+    defer sink.deinit();
+
+    _ = try decoder.feed("\x1bP", &sink, false);
+    var letters: [512]u8 = undefined;
+    @memset(letters[0..], 'a');
+    for (0..9) |_| _ = try decoder.feed(letters[0..], &sink, false);
+    _ = try decoder.feed("\x1b\\", &sink, false);
+    _ = try decoder.feed("ix", &sink, false);
+
+    try expectKeys(&sink, &.{ Key.char('i'), Key.char('x') });
+    try std.testing.expectEqual(@as(usize, 1), sink.discards);
+}
+
+test "oversized CSI parameters discard through final byte and keys resume" {
+    const gpa = std.testing.allocator;
+    var decoder = Decoder.init(gpa, null);
+    defer decoder.deinit();
+    var sink: TestSink = .{ .gpa = gpa };
+    defer sink.deinit();
+
+    _ = try decoder.feed("\x1b[", &sink, false);
+    var params: [500]u8 = undefined;
+    for (0..10) |_| {
+        for (0..params.len) |i| params[i] = if (i % 2 == 0) ';' else '9';
+        _ = try decoder.feed(params[0..], &sink, false);
+    }
+    _ = try decoder.feed("ix", &sink, false);
+
+    try expectKeys(&sink, &.{Key.char('x')});
+    try std.testing.expectEqual(@as(usize, 1), sink.discards);
+}
+
+test "discarded strings end at arrow escape and CAN" {
+    const gpa = std.testing.allocator;
+    var decoder = Decoder.init(gpa, null);
+    defer decoder.deinit();
+    var sink: TestSink = .{ .gpa = gpa };
+    defer sink.deinit();
+
+    var dcs: [4100]u8 = undefined;
+    dcs[0] = 0x1b;
+    dcs[1] = 'P';
+    @memset(dcs[2..], 'a');
+    const up: Key = .{ .code = .up };
+
+    _ = try decoder.feed(dcs[0..], &sink, false);
+    _ = try decoder.feed("\x1b[A", &sink, false);
+    try expectKeys(&sink, &.{up});
+
+    _ = try decoder.feed(dcs[0..], &sink, false);
+    _ = try decoder.feed("\x18x", &sink, false);
+    try expectKeys(&sink, &.{ up, Key.char('x') });
+    try std.testing.expectEqual(@as(usize, 2), sink.discards);
+}
+
+test "ESC split across chunks inside discard completes ST" {
+    const gpa = std.testing.allocator;
+    var decoder = Decoder.init(gpa, null);
+    defer decoder.deinit();
+    var sink: TestSink = .{ .gpa = gpa };
+    defer sink.deinit();
+
+    var dcs: [4100]u8 = undefined;
+    dcs[0] = 0x1b;
+    dcs[1] = 'P';
+    @memset(dcs[2..], 'a');
+    _ = try decoder.feed(dcs[0..], &sink, false);
+    _ = try decoder.feed("\x1b", &sink, false);
+    _ = try decoder.feed("\\", &sink, false);
+    _ = try decoder.feed("i", &sink, false);
+
+    try expectKeys(&sink, &.{Key.char('i')});
+    try std.testing.expectEqual(@as(usize, 1), sink.discards);
+}
+
+test "malformed UTF-8 yields replacement key and keeps parsing" {
+    const gpa = std.testing.allocator;
+    var decoder = Decoder.init(gpa, null);
+    defer decoder.deinit();
+    var sink: TestSink = .{ .gpa = gpa };
+    defer sink.deinit();
+
+    _ = try decoder.feed("\xff", &sink, false);
+    _ = try decoder.feed("x", &sink, false);
+
+    try expectKeys(&sink, &.{ Key.char(0xfffd), Key.char('x') });
+    try std.testing.expectEqual(@as(usize, 0), sink.discards);
+}
+
+test "alt with malformed UTF-8 reports replacement and keeps the breaker" {
+    const gpa = std.testing.allocator;
+    var decoder = Decoder.init(gpa, null);
+    defer decoder.deinit();
+    var sink: TestSink = .{ .gpa = gpa };
+    defer sink.deinit();
+
+    _ = try decoder.feed("\x1b\xc2x", &sink, false);
+
+    try expectKeys(&sink, &.{ Key{ .code = .{ .char = 0xfffd }, .alt = true }, Key.char('x') });
+    try std.testing.expectEqual(@as(usize, 0), sink.discards);
+}
+
+test "aborted DCS ends at CAN and keys resume immediately" {
+    const gpa = std.testing.allocator;
+    var decoder = Decoder.init(gpa, null);
+    defer decoder.deinit();
+    var sink: TestSink = .{ .gpa = gpa };
+    defer sink.deinit();
+
+    _ = try decoder.feed("\x1bP abc \x18", &sink, false);
+    try expectKeys(&sink, &.{});
+    try std.testing.expectEqual(@as(usize, 1), sink.discards);
+    _ = try decoder.feed("x", &sink, false);
+    try expectKeys(&sink, &.{Key.char('x')});
+    try std.testing.expectEqual(@as(usize, 1), sink.discards);
+}
+
+test "aborted CSI ends at CAN and keys resume immediately" {
+    const gpa = std.testing.allocator;
+    var decoder = Decoder.init(gpa, null);
+    defer decoder.deinit();
+    var sink: TestSink = .{ .gpa = gpa };
+    defer sink.deinit();
+
+    _ = try decoder.feed("\x1b[1;\x18", &sink, false);
+    try expectKeys(&sink, &.{});
+    try std.testing.expectEqual(@as(usize, 1), sink.discards);
+    _ = try decoder.feed("x", &sink, false);
+    try expectKeys(&sink, &.{Key.char('x')});
+    try std.testing.expectEqual(@as(usize, 1), sink.discards);
+}
+
+test "CSI interrupted by ESC resumes at that ESC" {
+    const gpa = std.testing.allocator;
+    var decoder = Decoder.init(gpa, null);
+    defer decoder.deinit();
+    var sink: TestSink = .{ .gpa = gpa };
+    defer sink.deinit();
+
+    _ = try decoder.feed("\x1b[1;\x1b[A", &sink, false);
+
+    try expectKeys(&sink, &.{.{ .code = .up }});
+    try std.testing.expectEqual(@as(usize, 1), sink.discards);
+}
+
+test "CSI ignores bytes outside parameter range through its final byte" {
+    const gpa = std.testing.allocator;
+    var decoder = Decoder.init(gpa, null);
+    defer decoder.deinit();
+    var sink: TestSink = .{ .gpa = gpa };
+    defer sink.deinit();
+
+    _ = try decoder.feed("\x1b[1\x80;m", &sink, false);
+    try expectKeys(&sink, &.{});
+    try std.testing.expectEqual(@as(usize, 1), sink.discards);
+    _ = try decoder.feed("x", &sink, false);
+    try expectKeys(&sink, &.{Key.char('x')});
+}
+
+test "poll timeout delivers Esc from a discarded string before the next key" {
+    const gpa = std.testing.allocator;
+    var decoder = Decoder.init(gpa, null);
+    defer decoder.deinit();
+    var sink: TestSink = .{ .gpa = gpa };
+    defer sink.deinit();
+
+    var dcs: [4100]u8 = undefined;
+    dcs[0] = 0x1b;
+    dcs[1] = 'P';
+    @memset(dcs[2..], 'a');
+    _ = try decoder.feed(dcs[0..], &sink, false);
+    try std.testing.expect(try decoder.feed("\x1b", &sink, false));
+    _ = try decoder.feed(&.{}, &sink, false);
+    try expectKeys(&sink, &.{.{ .code = .escape }});
+    _ = try decoder.feed("j", &sink, false);
+
+    try expectKeys(&sink, &.{ .{ .code = .escape }, Key.char('j') });
+    try std.testing.expectEqual(@as(usize, 1), sink.discards);
+}
+
+test "framed OSC completes when ST is split across chunks" {
+    const gpa = std.testing.allocator;
+    var decoder = Decoder.init(gpa, null);
+    defer decoder.deinit();
+    var sink: TestSink = .{ .gpa = gpa };
+    defer sink.deinit();
+
+    _ = try decoder.feed("\x1b]0;title", &sink, false);
+    _ = try decoder.feed("\x1b", &sink, false);
+    _ = try decoder.feed("\\", &sink, false);
+    _ = try decoder.feed("x", &sink, false);
+
+    try expectKeys(&sink, &.{Key.char('x')});
+    try std.testing.expectEqual(@as(usize, 0), sink.discards);
+}
+
+test "a framed OSC that fails to allocate is discarded whole and later keys work" {
+    const gpa = std.testing.allocator;
+    var failing = std.testing.FailingAllocator.init(gpa, .{ .fail_index = 0 });
+    var decoder = Decoder.init(failing.allocator(), null);
+    defer decoder.deinit();
+    var sink: TestSink = .{ .gpa = gpa };
+    defer sink.deinit();
+
+    var encoded: [16]u8 = undefined;
+    const payload = std.base64.standard.Encoder.encode(&encoded, ":q!");
+    var sequence: [64]u8 = undefined;
+    const osc = try std.fmt.bufPrint(&sequence, "\x1b]52;c;{s}\x1b\\", .{payload});
+    _ = try decoder.feed(osc, &sink, false);
+    _ = try decoder.feed("x", &sink, false);
+
+    try expectKeys(&sink, &.{Key.char('x')});
+    try std.testing.expectEqual(@as(usize, 0), sink.text.items.len);
+    try std.testing.expectEqual(@as(usize, 1), sink.discards);
+}
+
+test "oversized OSC under persistent allocation failure still terminates" {
+    const gpa = std.testing.allocator;
+    var failing = std.testing.FailingAllocator.init(gpa, .{ .fail_index = 0 });
+    var decoder = Decoder.init(failing.allocator(), null);
+    defer decoder.deinit();
+    var sink: TestSink = .{ .gpa = gpa };
+    defer sink.deinit();
+
+    _ = try decoder.feed("\x1b]", &sink, false);
+    var letters: [512]u8 = undefined;
+    @memset(&letters, 'a');
+    for (0..9) |_| _ = try decoder.feed(&letters, &sink, false);
+    _ = try decoder.feed("\x07x", &sink, false);
+
+    try expectKeys(&sink, &.{Key.char('x')});
+    try std.testing.expectEqual(@as(usize, 1), sink.discards);
+}
+
+test "key text allocation failure is reported as discarded input" {
+    var term: Terminal = undefined;
+    initTestTerminal(&term);
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    term.gpa = failing.allocator();
+    var sink: InputSink = .{ .term = &term };
+    try sink.emit(.{ .key_press = .{ .codepoint = vaxis.Key.multicodepoint, .text = "e\u{301}" } });
+
+    try std.testing.expectEqual(Event{ .input_discarded = {} }, try term.nextEvent());
+    try std.testing.expect((term.loop.tryEvent() catch null) == null);
+}
+
+test "parser allocation failure resets state and later keys work" {
+    const gpa = std.testing.allocator;
+    var failing = std.testing.FailingAllocator.init(gpa, .{ .fail_index = 0 });
+    var decoder = Decoder.init(failing.allocator(), null);
+    defer decoder.deinit();
+    var sink: TestSink = .{ .gpa = gpa };
+    defer sink.deinit();
+
+    // The rest of the failed paste, split across reads, never becomes keys.
+    _ = try decoder.feed("\x1b[200~", &sink, false);
+    _ = try decoder.feed(":q!\r\x1b[A\x1b[2", &sink, false);
+    _ = try decoder.feed("01~x", &sink, false);
+
+    try expectKeys(&sink, &.{Key.char('x')});
+    try std.testing.expectEqual(@as(usize, 1), sink.discards);
+}
+
+test "ground ESC scan examines each ASCII byte at most once per chunk" {
+    const gpa = std.testing.allocator;
+    var input: [4096]u8 = undefined;
+    @memset(&input, 'a');
+    for ([_]usize{ 64, 512, 4096 }) |len| {
+        var decoder = Decoder.init(gpa, null);
+        defer decoder.deinit();
+        var sink: TestSink = .{ .gpa = gpa };
+        defer sink.deinit();
+
+        _ = try decoder.feed(input[0..len], &sink, false);
+        try std.testing.expect(decoder.scan_examined > 0);
+        try std.testing.expect(decoder.scan_examined <= 2 * len);
+        try std.testing.expectEqual(len, sink.keys.items.len);
+    }
+}
+
+test "consecutive discards coalesce until consumed" {
+    var term: Terminal = undefined;
+    initTestTerminal(&term);
+    var sink: InputSink = .{ .term = &term };
+    try sink.discarded();
+    try sink.discarded();
+    try sink.discarded();
+
+    try std.testing.expectEqual(Event{ .input_discarded = {} }, try term.nextEvent());
+    try std.testing.expect((term.loop.tryEvent() catch null) == null);
+
+    try sink.discarded();
+    try std.testing.expectEqual(Event{ .input_discarded = {} }, try term.nextEvent());
+    try std.testing.expect((term.loop.tryEvent() catch null) == null);
+}
+
+test "read errors distinguish retry, cancellation and disconnect" {
+    try std.testing.expectEqual(ReadAction.retry, classifyReadError(error.SystemResources));
+    try std.testing.expectEqual(ReadAction.retry, classifyReadError(error.WouldBlock));
+    try std.testing.expectEqual(ReadAction.retry, classifyReadError(error.LockViolation));
+    try std.testing.expectEqual(ReadAction.cancel, classifyReadError(error.Canceled));
+    for ([_]anyerror{
+        error.EndOfStream,
+        error.InputOutput,
+        error.BrokenPipe,
+        error.ConnectionResetByPeer,
+        error.NotOpenForReading,
+        error.Unexpected,
+        error.AccessDenied,
+    }) |err| try std.testing.expectEqual(ReadAction.disconnect, classifyReadError(err));
 }

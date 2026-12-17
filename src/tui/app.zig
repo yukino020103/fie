@@ -11,6 +11,8 @@ const FilePicker = @import("file_picker.zig").FilePicker;
 const Session = @import("search.zig").Session;
 const Overlay = @import("renderer.zig").Overlay;
 
+const discard_notice = "Ignored a malformed terminal sequence.";
+
 const ViewId = fie.editor.ViewId;
 const BufferId = fie.editor.BufferId;
 const Viewport = fie.viewport.Viewport;
@@ -71,7 +73,7 @@ pub fn run(process: std.process.Init, editor: *fie.editor.Editor) !void {
         const overlay = app.overlay();
         const picker_focus = app.focus == .picker or app.focus == .file_picker;
         if (picker_focus and event != .resize) {
-            renderer.drawBottom(screen, null, null);
+            renderer.drawBottom(screen, if (event == .input_discarded) app.message else null, null);
         } else if (screen.height >= 3 and app.bottom_only) {
             renderer.drawBottom(screen, app.message, overlay.prompt);
         } else {
@@ -242,7 +244,7 @@ const App = struct {
         const at_end = self.prompt.cursor == old_len;
         self.bottom_only = true;
         switch (event) {
-            .resize, .background => unreachable,
+            .resize, .background, .input_discarded => unreachable,
             .text, .paste => |text| try self.prompt.insert(self.editor.gpa, text),
             .key => |key| switch (try self.prompt.handle(self.editor.gpa, self.editor.keymap, key)) {
                 .editing => {},
@@ -307,6 +309,11 @@ const App = struct {
             self.bottom_only = false;
             self.cancel();
         }
+        if (event == .input_discarded) {
+            self.message = .{ .notice = discard_notice };
+            self.bottom_only = true;
+            return false;
+        }
         if (event == .background) {
             if (self.focus == .search and self.focus.search.stale()) try self.preview(false);
             if (self.focus == .file_picker) try self.focus.file_picker.poll(self.prompt.text.items);
@@ -317,12 +324,16 @@ const App = struct {
             if (self.focus == .search and self.focus.search.stale()) try self.preview(false);
             return false;
         }
+        if (self.message) |message| switch (message) {
+            .notice => self.message = null,
+            .info, .err => {},
+        };
         if (self.focus != .document) return self.promptEvent(event);
 
         self.message = null;
         const view = self.editor.view(self.editor.focused.?);
         switch (event) {
-            .resize, .background => unreachable,
+            .resize, .background, .input_discarded => unreachable,
             .key => |key| {
                 if (view.mode != .insert and view.prefix == null and !view.awaiting_register and
                     (key.eql(.char(':')) or key.eql(.char('/')) or key.eql(.char('?'))))
@@ -1381,6 +1392,55 @@ test "background events preserve the active prompt for redraw" {
     try std.testing.expectEqual(.command, std.meta.activeTag(app.focus));
     try std.testing.expectEqualStrings("q", app.prompt.text.items);
     try std.testing.expect(!app.bottom_only);
+}
+
+test "discarded input reports a message without cancelling a prompt or typing" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var editor = fie.editor.Editor.init(std.testing.allocator, std.testing.io, tmp.dir, &fie.keymap.default);
+    defer editor.deinit();
+    _ = try editor.open("note");
+    var app = try App.init(&editor);
+    defer app.deinit();
+
+    try press(&app, .char(':'));
+    try std.testing.expect(!try app.dispatch(.{ .input_discarded = {} }));
+    try std.testing.expectEqual(.command, std.meta.activeTag(app.focus));
+    try std.testing.expectEqualStrings("", app.prompt.text.items);
+    try std.testing.expectEqualStrings(discard_notice, app.message.?.notice);
+    try std.testing.expect(app.bottom_only);
+    try press(&app, .char('q'));
+    try std.testing.expectEqualStrings("q", app.prompt.text.items);
+    try std.testing.expect(app.message == null);
+
+    app.message = .{ .info = "kept" };
+    try press(&app, .char('w'));
+    try std.testing.expectEqualStrings("kept", app.message.?.info);
+}
+
+test "a discard notice does not mask a later picker error" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io, ".git", .default_dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "a\n" });
+    var editor = fie.editor.Editor.init(std.testing.allocator, io, tmp.dir, &fie.keymap.default);
+    defer editor.deinit();
+    _ = try editor.scratch();
+    var progress: PickerProgress = .{};
+    var app = try App.init(&editor);
+    defer app.deinit();
+    app.background_notify = progress.notify();
+    try std.testing.expect(!try app.dispatch(.{ .resize = .{ .width = 80, .height = 24 } }));
+    for (" f") |c| try press(&app, .char(c));
+    try progress.finish(&app);
+    try std.testing.expectEqualStrings("a.txt", app.focus.file_picker.current().?);
+    try tmp.dir.deleteFile(io, "a.txt");
+    try tmp.dir.createDir(io, "a.txt", .default_dir);
+    try std.testing.expect(!try app.dispatch(.{ .input_discarded = {} }));
+    try std.testing.expectEqualStrings(discard_notice, app.message.?.notice);
+    try std.testing.expectError(error.NotRegularFile, app.dispatch(.{ .key = .{ .code = .enter } }));
+    try std.testing.expect(app.message == null);
 }
 
 test "terminal paste respects mode, preserves registers, and writes normalized literal content" {

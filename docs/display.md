@@ -107,6 +107,21 @@ terminal, dispatches events and reveals the cursor before drawing.
 - On POSIX, when Kitty keyboard disambiguation is active, Esc sends its
   own complete sequence. A lone escape byte starts an unfinished sequence.
   With traditional encoding, fie waits up to 25 ms for more input before
-  treating that byte as an Esc key press.
+  treating a trailing escape byte—even one pending while a malformed
+  sequence is skipped—as an Esc key press. A trailing `ESC ESC` or `ESC O`
+  waits the same way, then becomes Alt-Esc or Alt-O.
+- On POSIX, oversized or malformed sequences are discarded with a status
+  message and never typed: CSI allows bytes 0x20–0x3F before its first
+  final byte 0x40–0x7E, ignoring any other byte through that final; OSC
+  ends at ST or BEL, and DCS, SOS, PM and APC at ST. CAN and SUB abort
+  and are consumed; ESC inside a CSI or SS3 aborts, and ESC in a string that does
+  not begin ST aborts, each resuming parsing at that ESC. A paste or OSC
+  that fails partway, such as when memory runs out, is skipped to its end,
+  and key text that cannot be allocated is reported as a discard. Malformed
+  UTF-8 in ground input becomes U+FFFD (typed in insert mode, unbound in
+  normal mode), not a discard. Windows console input arrives as key
+  records, not bytes, so these byte-level rules apply only on POSIX.
+- A transient read error waits 50 ms and retries; a disconnected terminal
+  ends the session with `TerminalDisconnected`.
 - Keep the terminal in place from `init` through `deinit`. Deinitializing
   stops input, leaves the alternate screen and restores terminal settings.

@@ -21,7 +21,7 @@ Proposed order, highest priority first. Items marked **Measure**, **Verify** or
 
 ## 2. Keep terminal input from losing work
 
-- [ ] Recover from oversized or malformed [terminal sequences](src/tui/terminal.zig)
+- [x] Recover from oversized or malformed [terminal sequences](src/tui/terminal.zig)
   without exiting or interpreting discarded bytes as commands. Check that the
   next valid key works and unsaved edits survive. Distinguish transient read
   errors from a disconnected terminal.
