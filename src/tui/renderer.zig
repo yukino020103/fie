@@ -11,6 +11,7 @@ const Theme = theme.Theme;
 const input = @import("prompt.zig");
 const Prompt = input.Prompt;
 const Picker = @import("picker.zig").Picker;
+const FilePicker = @import("file_picker.zig").FilePicker;
 
 pub const Message = union(enum) { info: []const u8, err: []const u8 };
 
@@ -132,6 +133,13 @@ pub const Renderer = struct {
         };
     }
 
+    /// Whether the file picker preview pane is visible at these full-screen
+    /// dimensions. Scheduling and drawing share this pure layout.
+    pub fn filePreviewVisible(width: u16, height: u16) bool {
+        const geometry = Popup.Geometry.of(width, height) orelse return false;
+        return PreviewPane.of(geometry.panel_width, geometry.fileRows().body).split;
+    }
+
     /// Keep frame storage and document bytes alive while reusing these
     /// cells for bottom-row-only updates.
     pub fn draw(self: *Renderer, frame: Allocator, root: vaxis.Window, view: *const View, viewport: *const Viewport, path: []const u8, message: ?Message, overlay: Overlay) !void {
@@ -222,54 +230,29 @@ pub const Renderer = struct {
     /// Overlay the active document without refitting its viewport. The
     /// preview has its own width and starts near the candidate's cursor.
     pub fn drawPicker(self: *Renderer, frame: Allocator, root: vaxis.Window, editor: *fie.editor.Editor, picker: *Picker, prompt: *const Prompt) !void {
-        if (root.width == 0 or root.height == 0) return;
         const styles = &self.styles;
+        const popup = Popup.open(root, styles) orelse return;
+        const panel = popup.panel;
         const edge = styles.role(.mode_normal);
         const text = styles.role(.text);
-        const framed = root.width >= 24 and root.height >= 7;
-        const x: u16 = if (framed) root.width / 16 else 0;
-        // Center above the status and prompt. Keep the full screen for
-        // the list when a very short terminal can't spare those two rows.
-        const available = if (root.height >= 6) root.height - 2 else root.height;
-        const y: u16 = if (framed) available / 14 else 0;
-        const outer = root.child(.{ .x_off = x, .y_off = y, .width = root.width - 2 * x, .height = available - 2 * y });
-        for (0..outer.height) |i| {
-            const row = screenRow(root.screen, i + y);
-            // A wide glyph straddling the left edge would hide the border.
-            if (x > 0 and row[x - 1].char.width == 2) row[x - 1] = .{ .style = text };
-            @memset(row[x..][0..outer.width], .{ .style = text });
-        }
-        const panel = if (framed) outer.child(.{ .border = .{ .where = .all, .style = edge } }) else outer;
-        const header = windowRow(panel, 0);
-        var query = header;
-        if (header.len >= 20) {
-            label(header, " Buffers", edge);
-            query = header[9..];
-            const count = try std.fmt.allocPrint(frame, "{d}/{d}", .{ picker.count, picker.items.len });
-            if (query.len >= count.len + 7) {
-                const right = query.len - count.len - 1;
-                label(query[right..], count, styles.role(.status_line));
-                query = query[0 .. right - 1];
-            }
-        }
-        drawPrompt(query, prompt, styles);
+        const count = try std.fmt.allocPrint(frame, "{d}/{d}", .{ picker.count, picker.items.len });
+        popupHeader(
+            windowRow(panel, 0),
+            " Buffers",
+            count,
+            styles.role(.status_line),
+            prompt,
+            styles,
+        );
         if (panel.height == 1) {
             _ = picker.visible(0);
             return;
         }
-        const footer = panel.height >= 8 and panel.width >= 32;
-        const height = panel.height - 1 - @as(u16, @intFromBool(footer));
-        if (footer) {
-            const help = windowRow(panel, panel.height - 1);
-            label(help, if (panel.width >= 62)
-                " Enter open   Esc cancel   Ctrl-n/p move   Ctrl-d/u half page"
-            else
-                " Enter open   Esc cancel", styles.role(.status_line));
-        }
+        const height = panel.height - 1 - @as(u16, @intFromBool(popup.geometry.footer));
+        popup.drawHelp(styles);
 
-        const preview = panel.width >= 64 and height >= 3;
-        const list_width = if (preview) @max(28, panel.width / 5 * 2) else panel.width;
-        const list = panel.child(.{ .y_off = 1, .width = list_width, .height = height });
+        const pane = PreviewPane.of(panel.width, height);
+        const list = panel.child(.{ .y_off = 1, .width = pane.list_width, .height = height });
         const visible = picker.visible(height);
         if (visible.len == 0) {
             label(windowRow(list, 0), "No matching buffers", styles.role(.status_line));
@@ -302,18 +285,116 @@ pub const Renderer = struct {
             drawName(cells[left..], item.name, indices, base, theme.overlay(base, styles.role(.picker_match)));
         }
 
-        if (preview) {
+        if (pane.split) {
             const id = editor.viewOf(picker.current().?).?;
-            const display = Display.fromView(editor.view(id), .{});
-            const region = panel.child(.{ .x_off = list_width + 1, .y_off = 1, .height = height });
-            for (1..1 + height) |i| label(windowRow(panel, i)[list_width..], "│", edge);
-            const bounds: Area = .{ .width = region.width, .height = height, .gutter = self.numbers != .none };
-            const options: fie.layout.Options = .{
-                .width = bounds.width - bounds.gutterWidth(display.document),
-                .tab_width = display.tab_width,
-            };
-            const top = fie.layout.moveRows(display.document, display.interaction.?.cursor, .up, height / 2, options);
-            try self.drawDocument(frame, region, display, top.visual.range.start);
+            const region = panel.child(.{ .x_off = pane.list_width + 1, .y_off = 1, .height = height });
+            for (1..1 + height) |i| label(windowRow(panel, i)[pane.list_width..], "│", edge);
+            try self.drawViewPreview(frame, region, editor.view(id));
+        }
+    }
+
+    fn drawViewPreview(self: *Renderer, frame: Allocator, region: vaxis.Window, view: *const View) !void {
+        const display = Display.fromView(view, .{});
+        const bounds: Area = .{ .width = region.width, .height = region.height, .gutter = self.numbers != .none };
+        const options: fie.layout.Options = .{
+            .width = bounds.width - bounds.gutterWidth(display.document),
+            .tab_width = display.tab_width,
+        };
+        const top = fie.layout.moveRows(display.document, display.interaction.?.cursor, .up, region.height / 2, options);
+        try self.drawDocument(frame, region, display, top.visual.range.start);
+    }
+
+    /// Overlay streaming workspace files. Discovery and preview I/O run
+    /// off-thread; the application thread drains batches, reconciles the
+    /// selection and polls previews before drawing.
+    pub fn drawFilePicker(self: *Renderer, frame: Allocator, root: vaxis.Window, editor: *fie.editor.Editor, picker: *FilePicker, prompt: *const Prompt) !void {
+        const styles = &self.styles;
+        const popup = Popup.open(root, styles) orelse return;
+        const panel = popup.panel;
+        const edge = styles.role(.mode_normal);
+        const text = styles.role(.text);
+        const failed = picker.failure != null;
+        const status: []const u8 = if (failed) "error" else if (picker.scanning) "scanning" else "complete";
+        const info = try std.fmt.allocPrint(frame, "{d}/{d} {s}", .{
+            picker.results.items.len,
+            picker.candidates.items.len,
+            status,
+        });
+        popupHeader(
+            windowRow(panel, 0),
+            " Files",
+            info,
+            styles.role(if (failed) .error_message else .status_line),
+            prompt,
+            styles,
+        );
+
+        const rows = popup.geometry.fileRows();
+        const show_root = rows.root;
+        if (show_root) {
+            const row = windowRow(panel, 1);
+            const prefix = " Root: ";
+            label(row, prefix, styles.role(.status_line));
+            if (row.len > prefix.len) label(row[prefix.len..], picker.root, styles.role(.status_line));
+        }
+        popup.drawHelp(styles);
+        const height = rows.body;
+        const pane = PreviewPane.of(popup.geometry.panel_width, height);
+        const visible = picker.visible(height);
+        if (height == 0) return;
+        const list = panel.child(.{ .y_off = 1 + @as(u16, @intFromBool(show_root)), .width = pane.list_width, .height = height });
+        if (visible.len == 0) {
+            if (failed and picker.candidates.items.len == 0) {
+                const message = try std.fmt.allocPrint(frame, "Scan failed: {s}", .{@errorName(picker.failure.?)});
+                label(windowRow(list, 0), message, styles.role(.error_message));
+            } else if (picker.scanning) {
+                label(windowRow(list, 0), "Scanning files...", styles.role(.status_line));
+            } else if (picker.candidates.items.len == 0) {
+                label(windowRow(list, 0), "No visible files", styles.role(.status_line));
+            } else {
+                label(windowRow(list, 0), "No matching files", styles.role(.status_line));
+            }
+            return;
+        }
+        const indices = try frame.alloc(usize, picker.matcher.queryLen());
+        for (visible, 0..) |item, index| {
+            const cells = windowRow(list, index);
+            const active = index + picker.top == picker.selected;
+            const base = if (active) styles.role(.picker_active) else text;
+            if (active) {
+                @memset(cells, .{ .style = base });
+                label(cells, "›", theme.overlay(base, edge));
+            }
+            if (cells.len <= 1) continue;
+            if (indices.len != 0) _ = (try picker.matcher.positions(item.label, indices)).?;
+            drawName(cells[1..], item.label, indices, base, theme.overlay(base, styles.role(.picker_match)));
+        }
+        if (!pane.split) return;
+
+        const preview_x = pane.list_width + 1;
+        const body_y = 1 + @as(u16, @intFromBool(show_root));
+        for (0..height) |i| label(windowRow(panel, body_y + i)[pane.list_width..], "│", edge);
+        const preview = panel.child(.{ .x_off = preview_x, .y_off = body_y, .width = pane.preview_width, .height = height });
+        const result = picker.previewResult() orelse return;
+        switch (result) {
+            .pending => label(windowRow(preview, 0), "Loading preview...", styles.role(.status_line)),
+            .binary => label(windowRow(preview, 0), "Binary file", styles.role(.status_line)),
+            .unavailable => |err| {
+                const message = try std.fmt.allocPrint(frame, "Preview failed: {s}", .{@errorName(err)});
+                label(windowRow(preview, 0), message, styles.role(.error_message));
+            },
+            .buffer => |number| {
+                const id = editor.viewOf(number) orelse return;
+                try self.drawViewPreview(frame, preview, editor.view(id));
+            },
+            .document => |doc| {
+                const body_height = height - @as(u16, @intFromBool(doc.truncated));
+                const body = preview.child(.{ .height = body_height });
+                var display = Display.fromDocument(doc.doc);
+                if (doc.syntax) |tree| display.syntax = .{ .tree = tree, .gpa = picker.gpa };
+                try self.drawDocument(frame, body, display, 0);
+                if (doc.truncated) label(windowRow(preview, body_height), " Truncated at 64 KiB", styles.role(.status_line));
+            },
         }
     }
 
@@ -345,6 +426,118 @@ pub const Renderer = struct {
         };
     }
 };
+
+/// Shared preview split proportions. The body height excludes the popup
+/// header, optional root row and help footer.
+const PreviewPane = struct {
+    split: bool,
+    list_width: u16,
+    preview_width: u16,
+
+    fn of(panel_width: u16, body_height: u16) PreviewPane {
+        if (panel_width < 64 or body_height < 3)
+            return .{ .split = false, .list_width = panel_width, .preview_width = 0 };
+        const list_width = @max(28, panel_width / 5 * 2);
+        return .{
+            .split = true,
+            .list_width = list_width,
+            .preview_width = panel_width - list_width - 1,
+        };
+    }
+};
+
+/// Shared popup geometry and clearing for the buffer and file pickers.
+const Popup = struct {
+    panel: vaxis.Window,
+    geometry: Geometry,
+
+    /// Pure panel geometry for a full-screen terminal, before windows are
+    /// clamped or pixels touched.
+    const Geometry = struct {
+        framed: bool,
+        x: u16,
+        y: u16,
+        width: u16,
+        height: u16,
+        panel_width: u16,
+        panel_height: u16,
+        footer: bool,
+
+        fn of(screen_width: u16, screen_height: u16) ?Geometry {
+            if (screen_width == 0 or screen_height == 0) return null;
+            const framed = screen_width >= 24 and screen_height >= 7;
+            const x: u16 = if (framed) screen_width / 16 else 0;
+            // Center above the status and prompt. Keep the full screen for
+            // the list when a very short terminal can't spare those two rows.
+            const available: u16 = if (screen_height >= 6) screen_height - 2 else screen_height;
+            const y: u16 = if (framed) available / 14 else 0;
+            const width = screen_width - 2 * x;
+            const height = available - 2 * y;
+            const panel_width = if (framed) width -| 2 else width;
+            const panel_height = if (framed) height -| 2 else height;
+            return .{
+                .framed = framed,
+                .x = x,
+                .y = y,
+                .width = width,
+                .height = height,
+                .panel_width = panel_width,
+                .panel_height = panel_height,
+                .footer = panel_height >= 8 and panel_width >= 32,
+            };
+        }
+
+        fn fileRows(self: Geometry) struct { root: bool, body: u16 } {
+            const root = self.panel_height >= 3;
+            return .{
+                .root = root,
+                .body = self.panel_height -| 1 -| @as(u16, @intFromBool(root)) -| @as(u16, @intFromBool(self.footer)),
+            };
+        }
+    };
+
+    fn open(root: vaxis.Window, styles: *const Theme) ?Popup {
+        const geometry = Geometry.of(root.width, root.height) orelse return null;
+        const edge = styles.role(.mode_normal);
+        const text = styles.role(.text);
+        const outer = root.child(.{ .x_off = geometry.x, .y_off = geometry.y, .width = geometry.width, .height = geometry.height });
+        for (0..outer.height) |i| {
+            const row = screenRow(root.screen, i + geometry.y);
+            // A wide glyph straddling the left edge would hide the border.
+            if (geometry.x > 0 and row[geometry.x - 1].char.width == 2) row[geometry.x - 1] = .{ .style = text };
+            @memset(row[geometry.x..][0..outer.width], .{ .style = text });
+        }
+        const panel = if (geometry.framed) outer.child(.{ .border = .{ .where = .all, .style = edge } }) else outer;
+        return .{
+            .panel = panel,
+            .geometry = geometry,
+        };
+    }
+
+    fn drawHelp(self: Popup, styles: *const Theme) void {
+        if (!self.geometry.footer) return;
+        const help = windowRow(self.panel, self.panel.height - 1);
+        label(help, if (self.panel.width >= 62)
+            " Enter open   Esc cancel   Ctrl-n/p move   Ctrl-d/u half page"
+        else
+            " Enter open   Esc cancel", styles.role(.status_line));
+    }
+};
+
+fn popupHeader(header: []Cell, title: []const u8, info: []const u8, info_style: Style, prompt: *const Prompt, styles: *const Theme) void {
+    var query = header;
+    const title_cells = title.len + 1;
+    if (header.len >= title_cells + 11) {
+        label(header, title, styles.role(.mode_normal));
+        query = header[title_cells..];
+        if (info.len != 0 and query.len >= info.len + 7) {
+            const right = query.len - info.len - 1;
+            label(query[right..], info, info_style);
+            query = query[0 .. right - 1];
+        }
+    }
+    drawPrompt(query, prompt, styles);
+}
 
 // Vaxis clamps the right and bottom when creating a child, but represents
 // clipped left/top edges with negative parent offsets. Intersect them before
@@ -645,6 +838,531 @@ fn testWindow(screen: *vaxis.Screen) vaxis.Window {
         .height = screen.height,
         .screen = screen,
     };
+}
+
+fn rowContains(cells: []const Cell, needle: []const u8) bool {
+    if (needle.len > cells.len) return false;
+    outer: for (0..cells.len - needle.len + 1) |start| {
+        for (needle, 0..) |byte, i| {
+            const cell = cells[start + i];
+            if (cell.char.width != 1 or cell.char.grapheme.len != 1 or cell.char.grapheme[0] != byte)
+                continue :outer;
+        }
+        return true;
+    }
+    return false;
+}
+
+fn expectRowContains(cells: []const Cell, needle: []const u8) !void {
+    try std.testing.expect(rowContains(cells, needle));
+}
+
+fn screenHas(screen: *vaxis.Screen, needle: []const u8) bool {
+    for (0..screen.height) |row| {
+        if (rowContains(screenRow(screen, row), needle)) return true;
+    }
+    return false;
+}
+
+fn testFilePicker(editor: *const fie.editor.Editor, paths: []const []const u8) !FilePicker {
+    try editor.dir.createDir(editor.io, ".git", .default_dir);
+    var picker = try FilePicker.init(editor.gpa, editor.io, editor.dir);
+    errdefer picker.deinit();
+    for (paths) |path| {
+        try picker.candidates.append(picker.gpa, .{ .path = path, .label = path, .score = 0 });
+    }
+    return picker;
+}
+
+test "file picker stays safe at zero and tiny sizes" {
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var editor = fie.editor.Editor.init(gpa, std.testing.io, tmp.dir, &fie.keymap.default);
+    defer editor.deinit();
+    var picker = try testFilePicker(&editor, &.{"src/main.zig"});
+    defer picker.deinit();
+    try picker.filter("");
+    const prompt: Prompt = .{ .prefix = '>' };
+    var renderer = Renderer.init(&fie.theme.night, .rgb);
+    defer renderer.deinit(gpa);
+    var frame = std.heap.ArenaAllocator.init(gpa);
+    defer frame.deinit();
+    for (0..6) |size| {
+        var screen = try vaxis.Screen.init(gpa, .{ .cols = @intCast(size), .rows = @intCast(size), .x_pixel = 0, .y_pixel = 0 });
+        defer screen.deinit(gpa);
+        try renderer.drawFilePicker(frame.allocator(), testWindow(&screen), &editor, &picker, &prompt);
+        if (size == 0) continue;
+        try std.testing.expectEqualStrings(">", screenRow(&screen, 0)[0].char.grapheme);
+        if (size >= 2) try std.testing.expectEqualStrings("›", screenRow(&screen, 1 + @as(usize, @intFromBool(size >= 3)))[0].char.grapheme);
+        if (size >= 3) {
+            const root = screenRow(&screen, 1);
+            try std.testing.expectEqualStrings(" ", root[0].char.grapheme);
+            try std.testing.expectEqualStrings("R", root[1].char.grapheme);
+            try std.testing.expectEqualStrings("o", root[2].char.grapheme);
+        }
+    }
+}
+
+test "full-width file picker shows safe root, counts, highlights and popup help" {
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var editor = fie.editor.Editor.init(gpa, std.testing.io, tmp.dir, &fie.keymap.default);
+    defer editor.deinit();
+    var picker = try testFilePicker(&editor, &.{ "src/rendering/file_picker.zig", "src/main.zig" });
+    defer picker.deinit();
+    const bad_root = try gpa.dupe(u8, "/tmp/\xff\x1b[31m\nroot");
+    gpa.free(picker.root);
+    picker.root = bad_root;
+    try picker.filter("picker");
+    var prompt: Prompt = .{ .prefix = '>' };
+    defer prompt.deinit(gpa);
+    try prompt.insert(gpa, "picker");
+    var renderer = Renderer.init(&fie.theme.night, .rgb);
+    defer renderer.deinit(gpa);
+    var frame = std.heap.ArenaAllocator.init(gpa);
+    defer frame.deinit();
+    var screen = try vaxis.Screen.init(gpa, .{ .cols = 50, .rows = 12, .x_pixel = 0, .y_pixel = 0 });
+    defer screen.deinit(gpa);
+    try renderer.drawFilePicker(frame.allocator(), testWindow(&screen), &editor, &picker, &prompt);
+    try std.testing.expectEqualStrings("╭", screenRow(&screen, 0)[3].char.grapheme);
+    const header = screenRow(&screen, 1);
+    try expectRowContains(header, ">picker");
+    try expectRowContains(header, "1/2 complete");
+    const root = screenRow(&screen, 2);
+    try expectRowContains(root, "Root: /tmp/??[31m?root");
+    for (root) |cell| {
+        if (cell.char.grapheme.len == 0) continue;
+        try std.testing.expect(std.unicode.utf8ValidateSlice(cell.char.grapheme));
+        for (cell.char.grapheme) |byte| try std.testing.expect(byte >= 0x20 and byte != 0x7f);
+    }
+    const row = screenRow(&screen, 3);
+    try expectRowContains(row, "src/rendering/file_picker.zig");
+    const base = renderer.styles.role(.picker_active);
+    const matched = theme.overlay(base, renderer.styles.role(.picker_match));
+    try std.testing.expectEqualStrings("›", row[4].char.grapheme);
+    try std.testing.expectEqual(theme.overlay(base, renderer.styles.role(.mode_normal)), row[4].style);
+    try std.testing.expectEqualStrings("s", row[5].char.grapheme);
+    try std.testing.expectEqual(base, row[5].style);
+    try std.testing.expectEqualStrings("p", row[24].char.grapheme);
+    try std.testing.expectEqual(matched, row[24].style);
+    try std.testing.expectEqualStrings("r", row[29].char.grapheme);
+    try std.testing.expectEqual(matched, row[29].style);
+    const help = screenRow(&screen, 8);
+    try expectRowContains(help, "Enter open");
+    try expectRowContains(help, "Esc cancel");
+}
+
+test "file picker header and empty states track progress, filtering and failure" {
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var editor = fie.editor.Editor.init(gpa, std.testing.io, tmp.dir, &fie.keymap.default);
+    defer editor.deinit();
+    var picker = try testFilePicker(&editor, &.{});
+    defer picker.deinit();
+    var prompt: Prompt = .{ .prefix = '>' };
+    defer prompt.deinit(gpa);
+    var renderer = Renderer.init(&fie.theme.night, .rgb);
+    defer renderer.deinit(gpa);
+    var frame = std.heap.ArenaAllocator.init(gpa);
+    defer frame.deinit();
+    var screen = try vaxis.Screen.init(gpa, .{ .cols = 80, .rows = 24, .x_pixel = 0, .y_pixel = 0 });
+    defer screen.deinit(gpa);
+
+    picker.scanning = true;
+    try renderer.drawFilePicker(frame.allocator(), testWindow(&screen), &editor, &picker, &prompt);
+    try expectRowContains(screenRow(&screen, 2), "0/0 scanning");
+    try expectRowContains(screenRow(&screen, 4), "Scanning files...");
+
+    picker.scanning = false;
+    try renderer.drawFilePicker(frame.allocator(), testWindow(&screen), &editor, &picker, &prompt);
+    try expectRowContains(screenRow(&screen, 2), "0/0 complete");
+    try expectRowContains(screenRow(&screen, 4), "No visible files");
+
+    try picker.candidates.append(gpa, .{ .path = "src/main.zig", .label = "src/main.zig", .score = 0 });
+    try picker.candidates.append(gpa, .{ .path = "src/view.zig", .label = "src/view.zig", .score = 0 });
+    try picker.filter("");
+    try renderer.drawFilePicker(frame.allocator(), testWindow(&screen), &editor, &picker, &prompt);
+    try expectRowContains(screenRow(&screen, 2), "2/2 complete");
+    try expectRowContains(screenRow(&screen, 4), "src/main.zig");
+    try expectRowContains(screenRow(&screen, 5), "src/view.zig");
+
+    try picker.filter("zzz");
+    prompt.reset('>');
+    try prompt.insert(gpa, "zzz");
+    try renderer.drawFilePicker(frame.allocator(), testWindow(&screen), &editor, &picker, &prompt);
+    try expectRowContains(screenRow(&screen, 2), "0/2 complete");
+    try expectRowContains(screenRow(&screen, 4), "No matching files");
+
+    prompt.reset('>');
+    try picker.filter("");
+    picker.failure = error.AccessDenied;
+    try renderer.drawFilePicker(frame.allocator(), testWindow(&screen), &editor, &picker, &prompt);
+    try expectRowContains(screenRow(&screen, 2), "2/2 error");
+    try std.testing.expectEqual(renderer.styles.role(.error_message), screenRow(&screen, 2)[64].style);
+    try expectRowContains(screenRow(&screen, 4), "src/main.zig");
+
+    picker.candidates.clearRetainingCapacity();
+    picker.results.clearRetainingCapacity();
+    try renderer.drawFilePicker(frame.allocator(), testWindow(&screen), &editor, &picker, &prompt);
+    try expectRowContains(screenRow(&screen, 2), "0/0 error");
+    try expectRowContains(screenRow(&screen, 4), "Scan failed: AccessDenied");
+    try std.testing.expectEqual(renderer.styles.role(.error_message), screenRow(&screen, 4)[6].style);
+}
+
+const PreviewNotify = struct {
+    ready: std.Io.Event = .unset,
+
+    fn notify(self: *PreviewNotify) fie.discovery.Notify {
+        return .{ .context = self, .wake = wake };
+    }
+
+    fn wake(ptr: *anyopaque) void {
+        const self: *PreviewNotify = @ptrCast(@alignCast(ptr));
+        self.ready.set(std.testing.io);
+    }
+
+    fn wait(self: *PreviewNotify) !void {
+        try self.ready.waitTimeout(std.testing.io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } });
+        self.ready.reset();
+    }
+};
+
+fn settlePreview(progress: *PreviewNotify, picker: *FilePicker, editor: *const fie.editor.Editor) !fie.preview.Result {
+    while (true) {
+        picker.syncPreview(editor, true);
+        const result = picker.previewResult() orelse return error.NoPreview;
+        if (result != .pending) return result;
+        try progress.wait();
+    }
+}
+
+fn waitSyntax(progress: *PreviewNotify, picker: *FilePicker, editor: *const fie.editor.Editor) !fie.preview.Result {
+    var result = try settlePreview(progress, picker, editor);
+    while (result == .document and result.document.syntax == null) {
+        try progress.wait();
+        picker.syncPreview(editor, true);
+        result = picker.previewResult() orelse return error.NoPreview;
+    }
+    return result;
+}
+
+fn selectOnly(picker: *FilePicker, path: []const u8) !void {
+    picker.candidates.clearRetainingCapacity();
+    picker.results.clearRetainingCapacity();
+    try picker.candidates.append(picker.gpa, .{ .path = path, .label = path, .score = 0 });
+    try picker.filter("");
+}
+
+test "file preview split geometry matches drawn panes at resize thresholds" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var editor = fie.editor.Editor.init(gpa, io, tmp.dir, &fie.keymap.default);
+    defer editor.deinit();
+    var picker = try testFilePicker(&editor, &.{"a.txt"});
+    defer picker.deinit();
+    try picker.filter("");
+
+    const prompt: Prompt = .{ .prefix = '>' };
+    var renderer = Renderer.init(&fie.theme.night, .rgb);
+    defer renderer.deinit(gpa);
+    var frame = std.heap.ArenaAllocator.init(gpa);
+    defer frame.deinit();
+    for ([_]struct { w: u16, h: u16, split: bool }{
+        .{ .w = 64, .h = 4, .split = false },
+        .{ .w = 64, .h = 5, .split = true },
+        .{ .w = 73, .h = 9, .split = false },
+        .{ .w = 74, .h = 8, .split = false },
+        .{ .w = 74, .h = 9, .split = true },
+    }) |size| {
+        _ = frame.reset(.retain_capacity);
+        var screen = try vaxis.Screen.init(gpa, .{ .cols = size.w, .rows = size.h, .x_pixel = 0, .y_pixel = 0 });
+        defer screen.deinit(gpa);
+        try std.testing.expectEqual(size.split, Renderer.filePreviewVisible(size.w, size.h));
+        try renderer.drawFilePicker(frame.allocator(), testWindow(&screen), &editor, &picker, &prompt);
+        // Count only dividers inside the list row, not the popup borders.
+        const row = screenRow(&screen, if (size.h < 7) 2 else 3);
+        try expectRowContains(row, "a.txt");
+        var separators: usize = 0;
+        for (row[6 .. row.len - 6]) |cell| {
+            if (std.mem.eql(u8, cell.char.grapheme, "│")) separators += 1;
+        }
+        try std.testing.expectEqual(@as(usize, @intFromBool(size.split)), separators);
+    }
+}
+
+test "file preview renders highlighted standalone document with persistent gpa" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.zig", .data = "const answer = 42;\n// note\n" });
+    var editor = fie.editor.Editor.init(gpa, io, tmp.dir, &fie.keymap.default);
+    defer editor.deinit();
+    var picker = try testFilePicker(&editor, &.{"a.zig"});
+    defer picker.deinit();
+    var progress: PreviewNotify = .{};
+    picker.notify = progress.notify();
+    try picker.filter("");
+    const result = try waitSyntax(&progress, &picker, &editor);
+    try std.testing.expect(result == .document);
+    try std.testing.expect(result.document.syntax != null);
+
+    const prompt: Prompt = .{ .prefix = '>' };
+    var renderer = Renderer.init(&fie.theme.night, .rgb);
+    defer renderer.deinit(gpa);
+    var frame = std.heap.ArenaAllocator.init(gpa);
+    var screen = try vaxis.Screen.init(gpa, .{ .cols = 80, .rows = 24, .x_pixel = 0, .y_pixel = 0 });
+    defer screen.deinit(gpa);
+    try renderer.drawFilePicker(frame.allocator(), testWindow(&screen), &editor, &picker, &prompt);
+    const first = screenRow(&screen, 4);
+    try std.testing.expectEqualStrings("1", first[37].char.grapheme);
+    try std.testing.expectEqual(renderer.styles.role(.line_number), first[37].style);
+    try std.testing.expectEqualStrings("c", first[39].char.grapheme);
+    try std.testing.expectEqual([3]u8{ 0xbb, 0x9a, 0xf7 }, first[39].style.fg.rgb);
+    const second = screenRow(&screen, 5);
+    try std.testing.expectEqualStrings("2", second[37].char.grapheme);
+    try std.testing.expectEqualStrings("/", second[39].char.grapheme);
+    try std.testing.expect(second[39].style.italic);
+
+    frame.deinit();
+    var second_frame = std.heap.ArenaAllocator.init(gpa);
+    defer second_frame.deinit();
+    try renderer.drawFilePicker(second_frame.allocator(), testWindow(&screen), &editor, &picker, &prompt);
+    try std.testing.expectEqualStrings("c", first[39].char.grapheme);
+    try std.testing.expectEqual([3]u8{ 0xbb, 0x9a, 0xf7 }, first[39].style.fg.rgb);
+    try std.testing.expect(second[39].style.italic);
+}
+
+test "file preview wraps and clips long standalone content inside its pane" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const extra_lines: [30]u8 = @splat('\n');
+    const text = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789\n" ++ extra_lines;
+    try tmp.dir.writeFile(io, .{ .sub_path = "long.txt", .data = text });
+    var editor = fie.editor.Editor.init(gpa, io, tmp.dir, &fie.keymap.default);
+    defer editor.deinit();
+    var picker = try testFilePicker(&editor, &.{"long.txt"});
+    defer picker.deinit();
+    var progress: PreviewNotify = .{};
+    picker.notify = progress.notify();
+    try picker.filter("");
+    const result = try settlePreview(&progress, &picker, &editor);
+    try std.testing.expect(result == .document);
+
+    const prompt: Prompt = .{ .prefix = '>' };
+    var renderer = Renderer.init(&fie.theme.night, .rgb);
+    defer renderer.deinit(gpa);
+    var frame = std.heap.ArenaAllocator.init(gpa);
+    defer frame.deinit();
+    var screen = try vaxis.Screen.init(gpa, .{ .cols = 80, .rows = 24, .x_pixel = 0, .y_pixel = 0 });
+    defer screen.deinit(gpa);
+    try renderer.drawFilePicker(frame.allocator(), testWindow(&screen), &editor, &picker, &prompt);
+
+    const first = screenRow(&screen, 4);
+    try std.testing.expectEqualStrings("A", first[39].char.grapheme);
+    try std.testing.expectEqualStrings("i", first[73].char.grapheme);
+    const wrapped = screenRow(&screen, 5);
+    try std.testing.expectEqualStrings("↪", wrapped[37].char.grapheme);
+    try std.testing.expectEqualStrings("j", wrapped[43].char.grapheme);
+    for (4..19) |row| {
+        const cells = screenRow(&screen, row);
+        try std.testing.expectEqualStrings("│", cells[34].char.grapheme);
+        try std.testing.expectEqualStrings("│", cells[74].char.grapheme);
+    }
+    try expectRowContains(screenRow(&screen, 19), "Enter open");
+}
+
+test "file preview shows loading, binary, failure and clears stale cells when empty" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "text.txt", .data = "hello preview" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "bin.dat", .data = "a\x00b" });
+    var editor = fie.editor.Editor.init(gpa, io, tmp.dir, &fie.keymap.default);
+    defer editor.deinit();
+    var picker = try testFilePicker(&editor, &.{"text.txt"});
+    defer picker.deinit();
+    var progress: PreviewNotify = .{};
+    picker.notify = progress.notify();
+    try picker.filter("");
+
+    const prompt: Prompt = .{ .prefix = '>' };
+    var renderer = Renderer.init(&fie.theme.night, .rgb);
+    defer renderer.deinit(gpa);
+    var frame = std.heap.ArenaAllocator.init(gpa);
+    defer frame.deinit();
+    var screen = try vaxis.Screen.init(gpa, .{ .cols = 80, .rows = 24, .x_pixel = 0, .y_pixel = 0 });
+    defer screen.deinit(gpa);
+
+    picker.syncPreview(&editor, true);
+    try std.testing.expect(picker.previewResult() != null);
+    try std.testing.expect(picker.previewResult().? == .pending);
+    try renderer.drawFilePicker(frame.allocator(), testWindow(&screen), &editor, &picker, &prompt);
+    try expectRowContains(screenRow(&screen, 4), "Loading preview...");
+    try std.testing.expectEqual(renderer.styles.role(.status_line), screenRow(&screen, 4)[35].style);
+
+    const loaded = try settlePreview(&progress, &picker, &editor);
+    try std.testing.expect(loaded == .document);
+    try renderer.drawFilePicker(frame.allocator(), testWindow(&screen), &editor, &picker, &prompt);
+    try expectRowContains(screenRow(&screen, 4), "hello preview");
+
+    try selectOnly(&picker, "bin.dat");
+    const binary = try settlePreview(&progress, &picker, &editor);
+    try std.testing.expect(binary == .binary);
+    try renderer.drawFilePicker(frame.allocator(), testWindow(&screen), &editor, &picker, &prompt);
+    try expectRowContains(screenRow(&screen, 4), "Binary file");
+    try std.testing.expect(!screenHas(&screen, "hello preview"));
+    for (5..19) |row| {
+        const cells = screenRow(&screen, row);
+        for (35..74) |col| try std.testing.expectEqualStrings(" ", cells[col].char.grapheme);
+    }
+
+    try selectOnly(&picker, "missing.txt");
+    const missing = try settlePreview(&progress, &picker, &editor);
+    try std.testing.expectEqual(error.FileNotFound, missing.unavailable);
+    try renderer.drawFilePicker(frame.allocator(), testWindow(&screen), &editor, &picker, &prompt);
+    try expectRowContains(screenRow(&screen, 4), "Preview failed: FileNotFound");
+    try std.testing.expectEqual(renderer.styles.role(.error_message), screenRow(&screen, 4)[35].style);
+
+    try picker.filter("zzz");
+    picker.syncPreview(&editor, true);
+    try std.testing.expect(picker.previewResult() == null);
+    try renderer.drawFilePicker(frame.allocator(), testWindow(&screen), &editor, &picker, &prompt);
+    try expectRowContains(screenRow(&screen, 4), "No matching files");
+    try std.testing.expect(!screenHas(&screen, "Preview failed"));
+}
+
+test "file preview shows open buffer edits and preserves view state" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "note.txt", .data = "saved\nsecond\n" });
+    var editor = fie.editor.Editor.init(gpa, io, tmp.dir, &fie.keymap.default);
+    defer editor.deinit();
+    const note = try editor.open("note.txt");
+    const note_id = editor.bufferId(note);
+    const view = editor.view(note);
+    try view.buffer.edit(view.selections, .insert("draft "));
+    try std.testing.expect(view.buffer.document.dirty);
+    const selection = view.selectionSet().items.items[0];
+    const scratch = try editor.scratch();
+
+    var picker = try testFilePicker(&editor, &.{"note.txt"});
+    defer picker.deinit();
+    var progress: PreviewNotify = .{};
+    picker.notify = progress.notify();
+    try picker.filter("");
+    const result = try settlePreview(&progress, &picker, &editor);
+    try std.testing.expect(result == .buffer);
+    try std.testing.expectEqual(note_id, result.buffer);
+
+    const prompt: Prompt = .{ .prefix = '>' };
+    var renderer = Renderer.init(&fie.theme.night, .rgb);
+    defer renderer.deinit(gpa);
+    var frame = std.heap.ArenaAllocator.init(gpa);
+    defer frame.deinit();
+    var screen = try vaxis.Screen.init(gpa, .{ .cols = 80, .rows = 24, .x_pixel = 0, .y_pixel = 0 });
+    defer screen.deinit(gpa);
+    try renderer.drawFilePicker(frame.allocator(), testWindow(&screen), &editor, &picker, &prompt);
+    try expectRowContains(screenRow(&screen, 4), "draft saved");
+    try std.testing.expectEqual(scratch, editor.focused.?);
+    try std.testing.expectEqual(note, editor.previous.?);
+    try std.testing.expectEqual(selection, view.selectionSet().items.items[0]);
+}
+
+test "file preview indicates truncation outside the body even at the smallest split" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const big: [64 * 1024 + 10]u8 = @splat('x');
+    try tmp.dir.writeFile(io, .{ .sub_path = "big.txt", .data = &big });
+    var editor = fie.editor.Editor.init(gpa, io, tmp.dir, &fie.keymap.default);
+    defer editor.deinit();
+    var picker = try testFilePicker(&editor, &.{"big.txt"});
+    defer picker.deinit();
+    var progress: PreviewNotify = .{};
+    picker.notify = progress.notify();
+    try picker.filter("");
+    const result = try settlePreview(&progress, &picker, &editor);
+    try std.testing.expect(result == .document);
+    try std.testing.expect(result.document.truncated);
+
+    const prompt: Prompt = .{ .prefix = '>' };
+    var renderer = Renderer.init(&fie.theme.night, .rgb);
+    defer renderer.deinit(gpa);
+    var frame = std.heap.ArenaAllocator.init(gpa);
+    defer frame.deinit();
+    var screen = try vaxis.Screen.init(gpa, .{ .cols = 80, .rows = 24, .x_pixel = 0, .y_pixel = 0 });
+    defer screen.deinit(gpa);
+    try renderer.drawFilePicker(frame.allocator(), testWindow(&screen), &editor, &picker, &prompt);
+    try expectRowContains(screenRow(&screen, 18), "Truncated at 64 KiB");
+    try std.testing.expectEqual(renderer.styles.role(.status_line), screenRow(&screen, 18)[36].style);
+    try expectRowContains(screenRow(&screen, 19), "Enter open");
+
+    var small = try vaxis.Screen.init(gpa, .{ .cols = 74, .rows = 9, .x_pixel = 0, .y_pixel = 0 });
+    defer small.deinit(gpa);
+    picker.syncPreview(&editor, true);
+    try renderer.drawFilePicker(frame.allocator(), testWindow(&small), &editor, &picker, &prompt);
+    try expectRowContains(screenRow(&small, 5), "Truncated at 64 KiB");
+    try std.testing.expectEqual(renderer.styles.role(.status_line), screenRow(&small, 5)[35].style);
+    try std.testing.expectEqualStrings("│", screenRow(&small, 5)[69].char.grapheme);
+
+    var tiny = try vaxis.Screen.init(gpa, .{ .cols = 64, .rows = 5, .x_pixel = 0, .y_pixel = 0 });
+    defer tiny.deinit(gpa);
+    picker.syncPreview(&editor, true);
+    try renderer.drawFilePicker(frame.allocator(), testWindow(&tiny), &editor, &picker, &prompt);
+    try std.testing.expect(Renderer.filePreviewVisible(64, 5));
+    try expectRowContains(screenRow(&tiny, 4), "Truncated at 64 KiB");
+    try std.testing.expectEqual(renderer.styles.role(.status_line), screenRow(&tiny, 4)[30].style);
+}
+
+test "file preview hides the pane and reflows at narrow sizes" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "preview body" });
+    var editor = fie.editor.Editor.init(gpa, io, tmp.dir, &fie.keymap.default);
+    defer editor.deinit();
+    var picker = try testFilePicker(&editor, &.{"a.txt"});
+    defer picker.deinit();
+    var progress: PreviewNotify = .{};
+    picker.notify = progress.notify();
+    try picker.filter("");
+    _ = try settlePreview(&progress, &picker, &editor);
+
+    const prompt: Prompt = .{ .prefix = '>' };
+    var renderer = Renderer.init(&fie.theme.night, .rgb);
+    defer renderer.deinit(gpa);
+    var frame = std.heap.ArenaAllocator.init(gpa);
+    defer frame.deinit();
+    var screen = try vaxis.Screen.init(gpa, .{ .cols = 80, .rows = 24, .x_pixel = 0, .y_pixel = 0 });
+    defer screen.deinit(gpa);
+    try renderer.drawFilePicker(frame.allocator(), testWindow(&screen), &editor, &picker, &prompt);
+    try expectRowContains(screenRow(&screen, 4), "preview body");
+
+    picker.syncPreview(&editor, false);
+    try std.testing.expect(picker.previewResult() == null);
+    var narrow = try vaxis.Screen.init(gpa, .{ .cols = 50, .rows = 12, .x_pixel = 0, .y_pixel = 0 });
+    defer narrow.deinit(gpa);
+    try renderer.drawFilePicker(frame.allocator(), testWindow(&narrow), &editor, &picker, &prompt);
+    try std.testing.expectEqualStrings("›", screenRow(&narrow, 3)[4].char.grapheme);
+    try expectRowContains(screenRow(&narrow, 3)[5..], "a.txt");
+    try std.testing.expect(!screenHas(&narrow, "preview body"));
+    for (3..8) |row| {
+        const cells = screenRow(&narrow, row);
+        for (4..46) |col| try std.testing.expect(!std.mem.eql(u8, cells[col].char.grapheme, "│"));
+    }
 }
 
 test "picker previews unsaved text near the hidden cursor, without moving the view or its anchor" {

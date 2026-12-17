@@ -27,6 +27,7 @@ pub const Dispatch = struct {
         ptr: *anyopaque,
         get: *const fn (*anyopaque, ViewId) Context,
         pickBuffer: *const fn (*anyopaque) Allocator.Error!void,
+        pickFile: *const fn (*anyopaque) anyerror!void,
     } = null,
 
     fn forView(self: Dispatch, id: ViewId) Context {
@@ -309,6 +310,11 @@ pub const Editor = struct {
                 if (act == .buffer_picker) {
                     const frontend = dispatch.provider orelse return error.FrontendUnavailable;
                     try frontend.pickBuffer(frontend.ptr);
+                    return;
+                }
+                if (act == .file_picker) {
+                    const frontend = dispatch.provider orelse return error.FrontendUnavailable;
+                    try frontend.pickFile(frontend.ptr);
                     return;
                 }
                 const id = self.focused orelse break;

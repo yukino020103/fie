@@ -7,6 +7,7 @@ const Depth = @import("theme.zig").Depth;
 const Key = fie.key.Key;
 const Prompt = @import("prompt.zig").Prompt;
 const Picker = @import("picker.zig").Picker;
+const FilePicker = @import("file_picker.zig").FilePicker;
 const Session = @import("search.zig").Session;
 const Overlay = @import("renderer.zig").Overlay;
 
@@ -14,19 +15,24 @@ const ViewId = fie.editor.ViewId;
 const BufferId = fie.editor.BufferId;
 const Viewport = fie.viewport.Viewport;
 
+fn wakeTerminal(ptr: *anyopaque) void {
+    const term: *terminal.Terminal = @ptrCast(@alignCast(ptr));
+    term.wake();
+}
+
 pub fn run(process: std.process.Init, editor: *fie.editor.Editor) !void {
+    var term: terminal.Terminal = undefined;
+    try term.init(process);
+    defer term.deinit();
     var app = try App.init(editor);
     defer app.deinit();
+    app.background_notify = .{ .context = &term, .wake = wakeTerminal };
     var frame = std.heap.ArenaAllocator.init(process.gpa);
     defer frame.deinit();
     // Picker-only frames reuse the document behind the popup. Keep that
     // frame alive until the next full redraw, including through cancellation.
     var popup = std.heap.ArenaAllocator.init(process.gpa);
     defer popup.deinit();
-    var term: terminal.Terminal = undefined;
-    try term.init(process);
-    defer term.deinit();
-
     const depth = Depth.detect(&term.vx.caps, process.environ_map.get("TERM") orelse "");
     var renderer = Renderer.init(&fie.theme.night, depth);
     defer renderer.deinit(process.gpa);
@@ -60,7 +66,8 @@ pub fn run(process: std.process.Init, editor: *fie.editor.Editor) !void {
         if (quit) return;
 
         const overlay = app.overlay();
-        if (app.focus == .picker and event != .resize) {
+        const picker_focus = app.focus == .picker or app.focus == .file_picker;
+        if (picker_focus and event != .resize) {
             renderer.drawBottom(screen, null, null);
         } else if (screen.height >= 3 and app.bottom_only) {
             renderer.drawBottom(screen, app.message, overlay.prompt);
@@ -76,6 +83,9 @@ pub fn run(process: std.process.Init, editor: *fie.editor.Editor) !void {
         if (app.focus == .picker) {
             _ = popup.reset(.retain_capacity);
             try renderer.drawPicker(popup.allocator(), window, editor, &app.focus.picker, &app.prompt);
+        } else if (app.focus == .file_picker) {
+            _ = popup.reset(.retain_capacity);
+            try renderer.drawFilePicker(popup.allocator(), window, editor, &app.focus.file_picker, &app.prompt);
         }
         try term.present();
     }
@@ -87,10 +97,12 @@ const App = struct {
     viewports: std.AutoArrayHashMapUnmanaged(ViewId, Viewport) = .empty,
     area: Renderer.Area = .{ .width = 0, .height = 0, .gutter = true },
     feedback: std.ArrayList(u8) = .empty,
-    focus: union(enum) { document, command, search: Session, picker: Picker } = .document,
+    background_notify: ?fie.discovery.Notify = null,
+    focus: union(enum) { document, command, search: Session, picker: Picker, file_picker: FilePicker } = .document,
     prompt: Prompt = .{ .prefix = ':' },
     message: ?Message = null,
     bottom_only: bool = false,
+    file_preview_visible: bool = false,
 
     fn init(editor: *fie.editor.Editor) !App {
         var app: App = .{ .editor = editor };
@@ -103,6 +115,7 @@ const App = struct {
     fn deinit(self: *App) void {
         if (self.focus == .search) self.focus.search.deinit();
         if (self.focus == .picker) self.focus.picker.deinit();
+        if (self.focus == .file_picker) self.focus.file_picker.deinit();
         for (self.viewports.values()) |*vp| vp.deinit();
         self.viewports.deinit(self.editor.gpa);
         self.feedback.deinit(self.editor.gpa);
@@ -131,6 +144,20 @@ const App = struct {
         const self: *App = @ptrCast(@alignCast(ptr));
         self.focus = .{ .picker = try Picker.init(self.editor) };
         self.prompt.reset('>');
+    }
+
+    fn pickFile(ptr: *anyopaque) anyerror!void {
+        const self: *App = @ptrCast(@alignCast(ptr));
+        const notify = self.background_notify orelse return error.FrontendUnavailable;
+        const picker = try FilePicker.init(self.editor.gpa, self.editor.io, self.editor.dir);
+        self.focus = .{ .file_picker = picker };
+        self.prompt.reset('>');
+        self.message = null;
+        self.focus.file_picker.start(notify) catch |err| {
+            self.focus.file_picker.deinit();
+            self.focus = .document;
+            return err;
+        };
     }
 
     fn open(self: *App, path: ?[]const u8) !void {
@@ -178,7 +205,17 @@ const App = struct {
             self.focus.search.deinit();
         }
         if (self.focus == .picker) self.focus.picker.deinit();
+        if (self.focus == .file_picker) self.focus.file_picker.deinit();
         self.focus = .document;
+    }
+
+    fn openFilePickerPath(self: *App, path: []const u8) ![]u8 {
+        const gpa = self.editor.gpa;
+        const cwd = try self.editor.dir.realPathFileAlloc(self.editor.io, ".", gpa);
+        defer gpa.free(cwd);
+        const absolute = try std.fs.path.resolveAlloc(gpa, &.{ self.focus.file_picker.root, path });
+        defer gpa.free(absolute);
+        return try std.fs.path.relativeAlloc(gpa, cwd, null, cwd, absolute);
     }
 
     fn preview(self: *App, appended: bool) !void {
@@ -188,9 +225,13 @@ const App = struct {
     }
 
     fn promptEvent(self: *App, event: terminal.Event) !bool {
-        if (self.focus == .picker and event == .key) {
+        if ((self.focus == .picker or self.focus == .file_picker) and event == .key) {
             if (self.editor.keymap.pickerMotion(event.key)) |motion| {
-                self.focus.picker.navigate(motion);
+                if (self.focus == .picker) {
+                    self.focus.picker.navigate(motion);
+                } else {
+                    self.focus.file_picker.navigate(motion);
+                }
                 return false;
             }
         }
@@ -198,7 +239,7 @@ const App = struct {
         const at_end = self.prompt.cursor == old_len;
         self.bottom_only = true;
         switch (event) {
-            .resize => unreachable,
+            .resize, .background => unreachable,
             .text, .paste => |text| try self.prompt.insert(self.editor.gpa, text),
             .key => |key| switch (try self.prompt.handle(self.editor.gpa, self.editor.keymap, key)) {
                 .editing => {},
@@ -221,6 +262,14 @@ const App = struct {
                         self.editor.focus(id);
                         return false;
                     }
+                    if (self.focus == .file_picker) {
+                        const path = self.focus.file_picker.current() orelse return false;
+                        const open_path = try self.openFilePickerPath(path);
+                        defer self.editor.gpa.free(open_path);
+                        try self.open(open_path);
+                        self.cancel();
+                        return false;
+                    }
                     const session = &self.focus.search;
                     if (!try session.confirm(self.prompt.text.items)) {
                         self.message = .{ .err = "No matches" };
@@ -237,6 +286,7 @@ const App = struct {
         // leaves the candidate and document cells unchanged.
         const len = self.prompt.text.items.len;
         if (self.focus == .picker and len != old_len) try self.focus.picker.filter(self.prompt.text.items);
+        if (self.focus == .file_picker and len != old_len) try self.focus.file_picker.filter(self.prompt.text.items);
         if (self.focus == .search and (len != old_len or self.focus.search.stale())) {
             self.bottom_only = false;
             try self.preview(at_end and len > old_len);
@@ -247,11 +297,20 @@ const App = struct {
     /// True only for a successful quit request.
     fn dispatch(self: *App, event: terminal.Event) !bool {
         self.bottom_only = false;
+        // Reconcile after navigation, filtering and discovery have settled,
+        // and only if this event left the file picker open.
+        defer if (self.focus == .file_picker) self.focus.file_picker.syncPreview(self.editor, self.file_preview_visible);
         errdefer {
             self.bottom_only = false;
             self.cancel();
         }
+        if (event == .background) {
+            if (self.focus == .search and self.focus.search.stale()) try self.preview(false);
+            if (self.focus == .file_picker) try self.focus.file_picker.poll(self.prompt.text.items);
+            return false;
+        }
         if (event == .resize) {
+            self.file_preview_visible = Renderer.filePreviewVisible(event.resize.width, event.resize.height);
             if (self.focus == .search and self.focus.search.stale()) try self.preview(false);
             return false;
         }
@@ -260,7 +319,7 @@ const App = struct {
         self.message = null;
         const view = self.editor.view(self.editor.focused.?);
         switch (event) {
-            .resize => unreachable,
+            .resize, .background => unreachable,
             .key => |key| {
                 if (view.mode != .insert and view.prefix == null and !view.awaiting_register and
                     (key.eql(.char(':')) or key.eql(.char('/')) or key.eql(.char('?'))))
@@ -275,7 +334,12 @@ const App = struct {
                         self.focus = .{ .search = try Session.init(view, self.viewport(), if (key.code.char == '/') .forward else .backward, count) };
                     }
                 } else {
-                    try self.editor.handle(key, .{ .provider = .{ .ptr = self, .get = geometry, .pickBuffer = pickBuffer } });
+                    try self.editor.handle(key, .{ .provider = .{
+                        .ptr = self,
+                        .get = geometry,
+                        .pickBuffer = pickBuffer,
+                        .pickFile = pickFile,
+                    } });
                     if (self.editor.focused) |id| {
                         if (self.editor.view(id).wrapped) |dir| self.message = wrapMessage(dir);
                     }
@@ -412,6 +476,341 @@ test {
 
 fn press(app: *App, key: Key) !void {
     try std.testing.expect(!try app.dispatch(.{ .key = key }));
+}
+
+const PickerProgress = struct {
+    ready: std.Io.Event = .unset,
+
+    fn wake(ptr: *anyopaque) void {
+        const self: *PickerProgress = @ptrCast(@alignCast(ptr));
+        self.ready.set(std.testing.io);
+    }
+
+    fn notify(self: *PickerProgress) fie.discovery.Notify {
+        return .{ .context = self, .wake = wake };
+    }
+
+    fn finish(self: *PickerProgress, app: *App) !void {
+        while (app.focus.file_picker.scanning) {
+            self.ready.reset();
+            _ = try app.dispatch(.background);
+            if (app.focus.file_picker.scanning) try self.ready.waitTimeout(std.testing.io, .{
+                .duration = .{ .clock = .awake, .raw = .fromSeconds(5) },
+            });
+        }
+    }
+};
+
+fn pumpFilePreview(app: *App, progress: *PickerProgress) !void {
+    while (true) {
+        const current = app.focus.file_picker.previewResult() orelse return;
+        if (current != .pending) return;
+        progress.ready.reset();
+        _ = try app.dispatch(.background);
+        const after = app.focus.file_picker.previewResult() orelse return;
+        if (after != .pending) return;
+        try progress.ready.waitTimeout(std.testing.io, .{
+            .duration = .{ .clock = .awake, .raw = .fromSeconds(5) },
+        });
+    }
+}
+
+fn expectFilePreviewText(app: *App, expected: []const u8) !void {
+    const result = app.focus.file_picker.previewResult() orelse return error.NoPreview;
+    try std.testing.expect(result == .document);
+    const doc = result.document.doc;
+    const text = try doc.slice(.{ .start = 0, .end = doc.len() }, std.testing.allocator);
+    defer std.testing.allocator.free(text);
+    try std.testing.expectEqualStrings(expected, text);
+}
+
+test "workspace picker streams ignored-safe paths, cancels unchanged and opens or reuses files" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io, ".git", .default_dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = ".gitignore", .data = "ignored.txt\n" });
+    for ([_][]const u8{ "a.txt", "z.txt", "日 notes.txt", "bad\xffname.txt", ".hidden", "ignored.txt" }) |name|
+        try tmp.dir.writeFile(io, .{ .sub_path = name, .data = "file\n" });
+    var editor = fie.editor.Editor.init(std.testing.allocator, io, tmp.dir, &fie.keymap.default);
+    defer editor.deinit();
+    const existing = try editor.open("z.txt");
+    const original = try editor.scratch();
+    var progress: PickerProgress = .{};
+    var app = try App.init(&editor);
+    defer app.deinit();
+    app.background_notify = progress.notify();
+    for ("idirty") |c| try press(&app, .char(c));
+    try press(&app, .{ .code = .escape });
+    try press(&app, .char('v'));
+    const selection = editor.view(original).selectionSet().items.items[0];
+    for (" f") |c| try press(&app, .char(c));
+    try progress.finish(&app);
+    try std.testing.expectEqual(4, app.focus.file_picker.results.items.len);
+    try std.testing.expectEqualStrings("a.txt", app.focus.file_picker.current().?);
+    try std.testing.expectEqual(original, editor.focused.?);
+    try std.testing.expectEqual(existing, editor.previous.?);
+    try press(&app, .ctrlChar('['));
+    try std.testing.expectEqual(selection, editor.view(original).selectionSet().items.items[0]);
+    try std.testing.expectEqual(fie.view.Mode.select, editor.view(original).mode);
+    try std.testing.expectEqual(2, editor.buffers.count());
+    try std.testing.expect(editor.view(original).buffer.document.dirty);
+
+    for (" f") |c| try press(&app, .char(c));
+    try progress.finish(&app);
+    _ = try app.dispatch(.{ .paste = "no such result" });
+    try press(&app, .{ .code = .enter });
+    try std.testing.expect(app.focus == .file_picker);
+    try std.testing.expect(app.focus.file_picker.current() == null);
+    app.prompt.reset('>');
+    _ = try app.dispatch(.{ .paste = "zt" });
+    try press(&app, .{ .code = .enter });
+    try std.testing.expectEqual(existing, editor.focused.?);
+    try std.testing.expectEqual(original, editor.previous.?);
+    try std.testing.expectEqual(2, editor.buffers.count());
+
+    for (" f") |c| try press(&app, .char(c));
+    try progress.finish(&app);
+    _ = try app.dispatch(.{ .paste = "日" });
+    try press(&app, .{ .code = .enter });
+    try std.testing.expectEqualStrings("日 notes.txt", editor.view(editor.focused.?).buffer.location.?.path);
+    try std.testing.expect(app.viewports.contains(editor.focused.?));
+    try std.testing.expectEqual(existing, editor.previous.?);
+    for (" f") |c| try press(&app, .char(c));
+    try progress.finish(&app);
+    _ = try app.dispatch(.{ .paste = "xff" });
+    try press(&app, .{ .code = .enter });
+    try std.testing.expectEqualStrings("bad\xffname.txt", editor.view(editor.focused.?).buffer.location.?.path);
+
+    for (" f") |c| try press(&app, .char(c));
+    try progress.finish(&app);
+    _ = try app.dispatch(.{ .paste = "at" });
+    try std.testing.expectEqualStrings("a.txt", app.focus.file_picker.current().?);
+    try tmp.dir.deleteFile(io, "a.txt");
+    try press(&app, .{ .code = .enter });
+    try std.testing.expectEqualStrings("a.txt", editor.view(editor.focused.?).buffer.location.?.path);
+    try std.testing.expectEqual(0, editor.view(editor.focused.?).buffer.document.len());
+}
+
+test "file picker previews raw root-relative paths from a nested working directory" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io, ".git", .default_dir);
+    try tmp.dir.createDir(io, "sub", .default_dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = "root.txt", .data = "root\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "sub/inner.txt", .data = "inner\n" });
+    var dir = try tmp.dir.openDir(io, "sub", .{});
+    defer dir.close(io);
+    var editor = fie.editor.Editor.init(std.testing.allocator, io, dir, &fie.keymap.default);
+    defer editor.deinit();
+    const scratch = try editor.scratch();
+    var progress: PickerProgress = .{};
+    var app = try App.init(&editor);
+    defer app.deinit();
+    app.background_notify = progress.notify();
+    try std.testing.expect(!try app.dispatch(.{ .resize = .{ .width = 80, .height = 24 } }));
+    for (" f") |c| try press(&app, .char(c));
+    try progress.finish(&app);
+    try pumpFilePreview(&app, &progress);
+    try expectFilePreviewText(&app, "root\n");
+    try std.testing.expectEqual(scratch, editor.focused.?);
+    try std.testing.expect(app.focus.file_picker.root.len != 0 and
+        std.fs.path.isAbsolute(app.focus.file_picker.root));
+
+    _ = try app.dispatch(.{ .paste = "inner" });
+    try pumpFilePreview(&app, &progress);
+    try std.testing.expectEqualStrings("sub/inner.txt", app.focus.file_picker.current().?);
+    try expectFilePreviewText(&app, "inner\n");
+    try std.testing.expectEqual(scratch, editor.focused.?);
+}
+
+test "file picker preview prefers an open unsaved buffer without changing focus" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io, ".git", .default_dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "disk\n" });
+    var editor = fie.editor.Editor.init(gpa, io, tmp.dir, &fie.keymap.default);
+    defer editor.deinit();
+    const file = try editor.open("a.txt");
+    const view = editor.view(file);
+    try view.buffer.edit(view.selections, .insert("draft"));
+    const scratch = try editor.scratch();
+    const previous = editor.previous;
+    var progress: PickerProgress = .{};
+    var app = try App.init(&editor);
+    defer app.deinit();
+    app.background_notify = progress.notify();
+    try std.testing.expect(!try app.dispatch(.{ .resize = .{ .width = 80, .height = 24 } }));
+    for (" f") |c| try press(&app, .char(c));
+    try progress.finish(&app);
+    try pumpFilePreview(&app, &progress);
+    const result = app.focus.file_picker.previewResult().?;
+    try std.testing.expectEqual(editor.bufferId(file), result.buffer);
+    try std.testing.expectEqual(scratch, editor.focused.?);
+    try std.testing.expectEqual(previous, editor.previous.?);
+    try std.testing.expect(view.buffer.document.dirty);
+    try std.testing.expectEqual(2, editor.buffers.count());
+}
+
+test "file picker preview appears on wide resize, reuses visible resize and revalidates after hide" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io, ".git", .default_dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "one" });
+    var editor = fie.editor.Editor.init(gpa, io, tmp.dir, &fie.keymap.default);
+    defer editor.deinit();
+    _ = try editor.scratch();
+    var progress: PickerProgress = .{};
+    var app = try App.init(&editor);
+    defer app.deinit();
+    app.background_notify = progress.notify();
+    try std.testing.expect(!try app.dispatch(.{ .resize = .{ .width = 50, .height = 12 } }));
+    for (" f") |c| try press(&app, .char(c));
+    try progress.finish(&app);
+    try std.testing.expect(app.focus.file_picker.previewResult() == null);
+    try std.testing.expect(app.focus.file_picker.preview == null);
+
+    try std.testing.expect(!try app.dispatch(.{ .resize = .{ .width = 80, .height = 24 } }));
+    try pumpFilePreview(&app, &progress);
+    try expectFilePreviewText(&app, "one");
+    const doc = app.focus.file_picker.previewResult().?.document.doc;
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "two-longer" });
+    try std.testing.expect(!try app.dispatch(.{ .resize = .{ .width = 90, .height = 24 } }));
+    try std.testing.expect(app.focus.file_picker.previewResult().? == .document);
+    try std.testing.expectEqual(doc, app.focus.file_picker.previewResult().?.document.doc);
+    try expectFilePreviewText(&app, "one");
+
+    try std.testing.expect(!try app.dispatch(.{ .resize = .{ .width = 50, .height = 12 } }));
+    try std.testing.expect(app.focus.file_picker.previewResult() == null);
+    try std.testing.expect(app.focus.file_picker.preview.?.current() == null);
+    try std.testing.expect(!try app.dispatch(.{ .resize = .{ .width = 80, .height = 24 } }));
+    try pumpFilePreview(&app, &progress);
+    try expectFilePreviewText(&app, "two-longer");
+    try std.testing.expect(app.focus.file_picker.previewResult().?.document.doc != doc);
+}
+
+test "file picker preview clears on no matches and requests again after clearing the query" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io, ".git", .default_dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "alpha" });
+    var editor = fie.editor.Editor.init(gpa, io, tmp.dir, &fie.keymap.default);
+    defer editor.deinit();
+    _ = try editor.scratch();
+    var progress: PickerProgress = .{};
+    var app = try App.init(&editor);
+    defer app.deinit();
+    app.background_notify = progress.notify();
+    try std.testing.expect(!try app.dispatch(.{ .resize = .{ .width = 80, .height = 24 } }));
+    for (" f") |c| try press(&app, .char(c));
+    try progress.finish(&app);
+    try pumpFilePreview(&app, &progress);
+    try expectFilePreviewText(&app, "alpha");
+
+    _ = try app.dispatch(.{ .paste = "zzz" });
+    try std.testing.expect(app.focus.file_picker.current() == null);
+    try std.testing.expect(app.focus.file_picker.previewResult() == null);
+    try std.testing.expect(app.focus.file_picker.preview.?.current() == null);
+    try press(&app, .{ .code = .enter });
+    try std.testing.expect(app.focus == .file_picker);
+
+    for (0..3) |_| try press(&app, .{ .code = .backspace });
+    try pumpFilePreview(&app, &progress);
+    try expectFilePreviewText(&app, "alpha");
+    try std.testing.expectEqualStrings("a.txt", app.focus.file_picker.current().?);
+}
+
+test "file picker opens while preview loads and cancels loading on Esc" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io, ".git", .default_dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = "target.txt", .data = "hello\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "other.txt", .data = "other\n" });
+    var editor = fie.editor.Editor.init(gpa, io, tmp.dir, &fie.keymap.default);
+    defer editor.deinit();
+    const scratch = try editor.scratch();
+    var progress: PickerProgress = .{};
+    var app = try App.init(&editor);
+    defer app.deinit();
+    app.background_notify = progress.notify();
+    try std.testing.expect(!try app.dispatch(.{ .resize = .{ .width = 80, .height = 24 } }));
+    for (" f") |c| try press(&app, .char(c));
+    try progress.finish(&app);
+    try pumpFilePreview(&app, &progress);
+
+    _ = try app.dispatch(.{ .paste = "target" });
+    try std.testing.expect(app.focus.file_picker.previewResult().? == .pending);
+    try press(&app, .{ .code = .enter });
+    try std.testing.expect(app.focus == .document);
+    try std.testing.expectEqual(scratch, editor.previous.?);
+    const opened = editor.view(editor.focused.?);
+    try std.testing.expectEqualStrings("target.txt", opened.buffer.location.?.path);
+    const opened_text = try opened.buffer.document.slice(
+        .{ .start = 0, .end = opened.buffer.document.len() },
+        gpa,
+    );
+    defer gpa.free(opened_text);
+    try std.testing.expectEqualStrings("hello\n", opened_text);
+    try std.testing.expectEqual(2, editor.buffers.count());
+
+    for (" f") |c| try press(&app, .char(c));
+    try progress.finish(&app);
+    _ = try app.dispatch(.{ .paste = "other" });
+    const focused = editor.focused.?;
+    try press(&app, .ctrlChar('['));
+    try std.testing.expect(app.focus == .document);
+    try std.testing.expectEqual(focused, editor.focused.?);
+    try std.testing.expectEqual(2, editor.buffers.count());
+}
+
+test "workspace picker opens root-relative results from a nested working directory" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io, ".git", .default_dir);
+    try tmp.dir.createDir(io, "sub", .default_dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = "root.txt", .data = "root\n" });
+    var dir = try tmp.dir.openDir(io, "sub", .{});
+    defer dir.close(io);
+    var editor = fie.editor.Editor.init(std.testing.allocator, io, dir, &fie.keymap.default);
+    defer editor.deinit();
+    _ = try editor.scratch();
+    var progress: PickerProgress = .{};
+    var app = try App.init(&editor);
+    defer app.deinit();
+    app.background_notify = progress.notify();
+    for (" f") |c| try press(&app, .char(c));
+    try progress.finish(&app);
+    try std.testing.expectEqualStrings("root.txt", app.focus.file_picker.current().?);
+    try press(&app, .{ .code = .enter });
+    try std.testing.expectEqualStrings("../root.txt", editor.view(editor.focused.?).buffer.location.?.path);
+    try std.testing.expectEqual(5, editor.view(editor.focused.?).buffer.document.len());
+}
+
+test "background document updates refresh an active search preview" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var editor = fie.editor.Editor.init(std.testing.allocator, std.testing.io, tmp.dir, &fie.keymap.default);
+    defer editor.deinit();
+    _ = try editor.scratch();
+    var app = try App.init(&editor);
+    defer app.deinit();
+    try press(&app, .char('/'));
+    _ = try app.dispatch(.{ .paste = "needle" });
+    try std.testing.expectEqual(.missing, app.focus.search.result);
+    try editor.view(editor.focused.?).pasteText("needle");
+    _ = try app.dispatch(.background);
+    try std.testing.expectEqual(.found, app.focus.search.result);
+    try std.testing.expect(!app.focus.search.stale());
 }
 
 test "picker navigation and query editing don't commit until Enter" {
@@ -891,6 +1290,24 @@ test "editing a command does not change the document; Ctrl-[ cancels without run
     const saved = try tmp.dir.readFileAlloc(std.testing.io, "note", std.testing.allocator, .unlimited);
     defer std.testing.allocator.free(saved);
     try std.testing.expectEqualStrings("x\n", saved);
+}
+
+test "background events preserve the active prompt for redraw" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var editor = fie.editor.Editor.init(std.testing.allocator, std.testing.io, tmp.dir, &fie.keymap.default);
+    defer editor.deinit();
+    _ = try editor.open("note");
+    var app = try App.init(&editor);
+    defer app.deinit();
+
+    try press(&app, .char(':'));
+    try press(&app, .char('q'));
+    try std.testing.expectEqualStrings("q", app.prompt.text.items);
+    try std.testing.expect(!try app.dispatch(.{ .background = {} }));
+    try std.testing.expectEqual(.command, std.meta.activeTag(app.focus));
+    try std.testing.expectEqualStrings("q", app.prompt.text.items);
+    try std.testing.expect(!app.bottom_only);
 }
 
 test "terminal paste respects mode, preserves registers, and writes normalized literal content" {

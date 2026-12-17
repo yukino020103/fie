@@ -163,7 +163,10 @@ const yank: Action = .{ .registers = .yank };
 
 /// Bindings normal and select mode share.
 const shared: []const Binding = &.{
-    .{ .key = .char(' '), .then = .{ .table = &.{bind(.char('b'), &.{.buffer_picker})} } },
+    .{ .key = .char(' '), .then = .{ .table = &.{
+        bind(.char('b'), &.{.buffer_picker}),
+        bind(.char('f'), &.{.file_picker}),
+    } } },
     bind(.ctrlChar('6'), &.{.{ .editor = .alternate_or_number }}),
     bind(.ctrlChar('^'), &.{.{ .editor = .alternate_or_number }}),
     bind(.char('*'), &.{.{ .search = .selection }}),

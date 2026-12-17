@@ -21,6 +21,8 @@ pub const Action = union(enum) {
     editor: EditorAction,
     /// Ask the frontend to present open buffers without changing focus.
     buffer_picker,
+    /// Ask the frontend to find and open a workspace file.
+    file_picker,
     /// The buffer, at the view's selection set.
     buffer: BufferAction,
     /// The view's selection set.

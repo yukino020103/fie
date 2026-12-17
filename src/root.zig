@@ -10,6 +10,7 @@ pub const transform = @import("transform.zig");
 pub const buffer = @import("buffer.zig");
 pub const file = @import("file.zig");
 pub const discovery = @import("discovery.zig");
+pub const preview = @import("preview.zig");
 pub const history = @import("history.zig");
 pub const key = @import("key.zig");
 pub const action = @import("action.zig");
@@ -38,6 +39,7 @@ test {
     _ = buffer;
     _ = file;
     _ = discovery;
+    _ = preview;
     _ = history;
     _ = key;
     _ = action;

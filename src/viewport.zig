@@ -56,7 +56,24 @@ pub const Viewport = struct {
         const after = self.primaryCursor(view);
         if (before == after) return;
         const row = self.screenRow(before) orelse return self.revealPosition(after);
-        self.placeAt(after, row.index);
+        var index = row.index;
+        if (direction == .down) {
+            // Each remaining logical line supplies at least one visual row.
+            // Only count wraps when EOF could pass the bottom margin.
+            const doc = &self.buffer.document;
+            const bottom = self.bottomRow();
+            const needed = bottom -| index;
+            if (needed > 0) {
+                var rows = layout.Rows.init(doc, after, self.options());
+                if (doc.lineCount() - rows.line <= needed) {
+                    _ = rows.next(); // The cursor's own row.
+                    var below: usize = 0;
+                    while (below < needed and rows.next() != null) below += 1;
+                    index = bottom - below;
+                }
+            }
+        }
+        self.placeAt(after, index);
     }
 
     const ScreenRow = struct { index: usize, at_start: bool };
@@ -86,11 +103,15 @@ pub const Viewport = struct {
         self.revealPosition(self.primaryCursor(view));
     }
 
+    fn bottomRow(self: *const Viewport) usize {
+        return self.height - 1 - @min(self.scrolloff, (self.height - 1) / 2);
+    }
+
     /// Reveal a code-point boundary without changing the view's selections.
     pub fn revealPosition(self: *Viewport, cursor: usize) void {
         if (self.width == 0 or self.height == 0) return;
-        const margin = @min(self.scrolloff, (self.height - 1) / 2);
-        const bottom = self.height - 1 - margin;
+        const bottom = self.bottomRow();
+        const margin = self.height - 1 - bottom;
 
         // Reflow can put the cursor before the anchor but on the same row.
         const anchor = self.buffer.anchor(self.anchor);
@@ -171,9 +192,9 @@ test "half pages keep the primary screen row, move all cursors and clamp saturat
     try view.handle(.ctrlChar('d'), context);
     vp.revealCursor(&view);
     try std.testing.expectEqual(18, vp.primaryCursor(&view));
-    try expectRows(&vp, &.{ 16, 18 });
+    try expectRows(&vp, &.{ 12, 14, 16, 18 });
     try view.handle(.ctrlChar('d'), context);
-    try expectRows(&vp, &.{ 16, 18 });
+    try expectRows(&vp, &.{ 12, 14, 16, 18 });
     try view.handle(.char('9'), context);
     try view.handle(.ctrlChar('u'), context);
     vp.revealCursor(&view);
@@ -218,6 +239,17 @@ test "half pages extend by wrapped rows, including a one-row viewport" {
     try std.testing.expectError(error.LayoutUnavailable, view.handle(.ctrlChar('d'), context));
     try std.testing.expectError(error.LayoutUnavailable, view.handle(.ctrlChar('d'), .{ .text_width = 8 }));
     try std.testing.expectEqual(extended, view.selectionSet().items.items[0]);
+
+    // The last row reaches the bottom margin before the cursor reaches EOF.
+    vp.width = 8;
+    vp.height = 4;
+    vp.revealCursor(&view);
+    try view.handle(.ctrlChar('d'), context);
+    vp.revealCursor(&view);
+    try expectRows(&vp, &.{ 16, 20, 21 });
+    try view.handle(.ctrlChar('d'), context);
+    vp.revealCursor(&view);
+    try expectRows(&vp, &.{ 16, 20, 21 });
 }
 
 test "scroll only at the margins and leave space below EOF" {

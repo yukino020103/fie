@@ -131,7 +131,14 @@ pub const Buffer = struct {
             else => |e| return e,
         }
 
-        var atomic = try location.dir.createFileAtomic(io, resolved orelse location.path, .{
+        // Renaming a temporary file needs directory access, not write access
+        // to the old file. Check the target before even adding a final LF.
+        const target = resolved orelse location.path;
+        if (permissions) |mode| {
+            if (mode.readOnly()) return error.AccessDenied;
+            try location.dir.access(io, target, .{ .write = true });
+        }
+        var atomic = try location.dir.createFileAtomic(io, target, .{
             .replace = true,
             .permissions = permissions orelse .default_file,
         });
@@ -691,6 +698,29 @@ test "Buffer opens a missing file empty and refuses one that isn't UTF-8" {
 
     try tmp.dir.writeFile(io, .{ .sub_path = "latin1.txt", .data = "caf\xe9" });
     try std.testing.expectError(error.InvalidUtf8, Buffer.open(gpa, io, tmp.dir, "latin1.txt", null));
+}
+
+test "save refuses read-only targets directly and through symlinks before editing" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "real", .data = "original" });
+    try tmp.dir.symLink(io, "real", "link", .{});
+    for ([_][]const u8{ "real", "link" }) |path| {
+        var buffer = try Buffer.open(gpa, io, tmp.dir, path, null);
+        defer buffer.deinit();
+        const id = try buffer.addSelectionSet(.point(0));
+        try buffer.edit(id, .insert("draft"));
+        try tmp.dir.setFilePermissions(io, "real", std.Io.File.Permissions.default_file.setReadOnly(true), .{});
+        const version = buffer.document.version;
+        try std.testing.expectError(error.AccessDenied, buffer.save(io));
+        try std.testing.expect(buffer.document.dirty);
+        try std.testing.expectEqual(version, buffer.document.version);
+        const saved = try readBack(tmp.dir, path);
+        defer gpa.free(saved);
+        try std.testing.expectEqualStrings("original", saved);
+    }
 }
 
 test "Buffer saving keeps permissions and symlinks" {

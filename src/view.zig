@@ -113,6 +113,7 @@ pub const View = struct {
 
         const was_prefixed = self.prefix != null;
         const count = self.count;
+        const register = self.register;
         self.clearPending();
         if (was_prefixed or key.ctrl or key.alt) return null;
         const c = switch (key.code) {
@@ -122,6 +123,8 @@ pub const View = struct {
         switch (self.mode) {
             .normal, .select => if (c >= '0' and c <= '9' and (c != '0' or count != null)) {
                 self.count = (count orelse 0) *| 10 +| (c - '0');
+                // A count after `"` and its register name keeps the register.
+                self.register = register;
             },
             .insert => return .{ .character = c },
         }
@@ -154,7 +157,7 @@ pub const View = struct {
         const times = count orelse 1;
         switch (act) {
             .editor => return error.EditorUnavailable,
-            .buffer_picker => return error.FrontendUnavailable,
+            .buffer_picker, .file_picker => return error.FrontendUnavailable,
             .buffer => |buffer_action| switch (buffer_action) {
                 .edit => |text_transform| try self.buffer.edit(self.selections, text_transform),
                 .erase => |deletion| try self.buffer.erase(self.selections, deletion),
@@ -1375,6 +1378,28 @@ test "View chooses registers and yanks what it deletes" {
     // A count before `"` carries over.
     try press(&view, "3\"ap");
     try expectText(&buffer, "aaaa");
+}
+
+test "View keeps a chosen register through a count" {
+    const gpa = std.testing.allocator;
+    var buffer = try Buffer.init(gpa, "x", null);
+    defer buffer.deinit();
+    var registers: Registers = .init(gpa);
+    defer registers.deinit();
+    var state: search.Search = .{ .gpa = gpa };
+    defer state.deinit();
+    try setRegister(&registers, Registers.default, &.{"default"});
+    try setRegister(&registers, 'a', &.{"a"});
+    var view = try View.init(&buffer, .{ .anchor = 0, .head = 1 }, &keymap.default, &registers, &state);
+    defer view.deinit();
+
+    try press(&view, "\"a3p");
+    try expectText(&buffer, "xaaa");
+    try std.testing.expectEqual(null, view.register);
+    try std.testing.expectEqual(null, view.count);
+    // An unbound key still clears a chosen register.
+    try press(&view, "\"az");
+    try std.testing.expectEqual(null, view.register);
 }
 
 test "View yanks with c and leaves select mode" {

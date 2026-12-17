@@ -10,7 +10,10 @@ const Input = union(enum) {
     translated: Event,
     winsize: vaxis.Winsize,
     paste: []const u8,
+    background: void,
 };
+
+const WakeState = enum { idle, pending };
 
 pub const Event = union(enum) {
     key: Key,
@@ -19,6 +22,8 @@ pub const Event = union(enum) {
     text: []const u8,
     /// Never interpret pasted bytes as key bindings.
     paste: []const u8,
+    /// Background state changed. This is an internal redraw opportunity.
+    background: void,
 };
 
 /// The terminal reader only queues input. The caller dispatches events,
@@ -31,6 +36,9 @@ pub const Terminal = struct {
     loop: vaxis.Loop(Input),
     borrowed: ?[]const u8,
     kitty: std.atomic.Value(bool),
+    // Protected by loop.queue.mutex, together with the queue and its wait.
+    wake_state: WakeState = .idle,
+    wake_after_event: bool = false,
 
     /// Keep this object in place until deinit: the reader and resize
     /// handler borrow its fields.
@@ -38,6 +46,8 @@ pub const Terminal = struct {
         self.gpa = process.gpa;
         self.borrowed = null;
         self.kitty = .init(false);
+        self.wake_state = .idle;
+        self.wake_after_event = false;
         self.tty = try vaxis.Tty.init(process.io, &self.output);
         errdefer self.tty.deinit();
         self.vx = try vaxis.init(process.io, self.gpa, process.environ_map, .{});
@@ -125,12 +135,51 @@ pub const Terminal = struct {
         };
     }
 
+    /// Coalesce worker notifications without waiting for queue capacity.
+    /// Shares the queue lock with nextInput so a full-queue wake cannot race
+    /// with the consumer draining the queue and deciding to sleep.
+    /// Callers must join their workers before deinit.
+    pub fn wake(self: *Terminal) void {
+        const queue = &self.loop.queue;
+        queue.mutex.lockUncancelable(self.loop.io);
+        defer queue.mutex.unlock(self.loop.io);
+        if (queue.closed != null or self.wake_state != .idle) return;
+        self.wake_state = .pending;
+        queue.not_empty.signal(self.loop.io);
+    }
+
     pub fn deinit(self: *Terminal) void {
         self.stopInput();
         if (self.borrowed) |text| self.gpa.free(text);
         self.vx.deinit(self.gpa, self.tty.writer());
         self.tty.deinit();
         self.* = undefined;
+    }
+
+    /// Vaxis owns the bounded queue. Its mutex also protects wake state so
+    /// checking a pending wake and waiting for input is one atomic decision.
+    fn nextInput(self: *Terminal) !Input {
+        const queue = &self.loop.queue;
+        const io = self.loop.io;
+        try queue.mutex.lock(io);
+        defer queue.mutex.unlock(io);
+        if (self.wake_after_event) {
+            self.wake_after_event = false;
+            self.wake_state = .idle;
+            return .{ .background = {} };
+        }
+        while (true) {
+            if (queue.drain()) |input| {
+                if (self.wake_state == .pending) self.wake_after_event = true;
+                return input;
+            }
+            if (self.wake_state == .pending) {
+                self.wake_state = .idle;
+                return .{ .background = {} };
+            }
+            if (queue.closed) |err| return err;
+            try queue.not_empty.wait(io, &queue.mutex);
+        }
     }
 
     /// Wait for the next supported event. Text and paste slices are borrowed
@@ -140,7 +189,7 @@ pub const Terminal = struct {
         if (self.borrowed) |text| self.gpa.free(text);
         self.borrowed = null;
         const event: Event = while (true) {
-            switch (try self.loop.nextEvent()) {
+            switch (try self.nextInput()) {
                 .key_press => |key| break try self.translateOwned(key) orelse continue,
                 .translated => |key| break key,
                 .winsize => |size| {
@@ -148,6 +197,7 @@ pub const Terminal = struct {
                     return .{ .resize = .{ .width = size.cols, .height = size.rows } };
                 },
                 .paste => |text| break .{ .paste = text },
+                .background => break .background,
             }
         };
         self.borrowed = switch (event) {
@@ -207,6 +257,111 @@ fn translate(key: vaxis.Key) ?Event {
         .alt = mods.alt,
         .shift = mods.shift and code != .char,
     } };
+}
+
+fn initTestTerminal(self: *Terminal) void {
+    self.* = undefined;
+    self.gpa = std.testing.allocator;
+    self.borrowed = null;
+    self.kitty = .init(false);
+    self.wake_state = .idle;
+    self.wake_after_event = false;
+    self.loop = .init(std.testing.io, &self.tty, &self.vx);
+}
+
+test "a worker wake reaches nextEvent without terminal input" {
+    const Work = struct {
+        fn run(term: *Terminal) void {
+            term.wake();
+        }
+    };
+    var term: Terminal = undefined;
+    initTestTerminal(&term);
+    const worker = try std.Thread.spawn(.{}, Work.run, .{&term});
+    defer worker.join();
+    try std.testing.expectEqual(Event{ .background = {} }, try term.nextEvent());
+    try std.testing.expect((term.loop.tryEvent() catch null) == null);
+}
+
+test "repeated notifications coalesce while their wake is pending" {
+    var term: Terminal = undefined;
+    initTestTerminal(&term);
+    term.wake();
+    term.wake();
+    try std.testing.expectEqual(Event{ .background = {} }, try term.nextEvent());
+    try std.testing.expect((term.loop.tryEvent() catch null) == null);
+}
+
+test "a full input queue delivers one event before its pending wake" {
+    var term: Terminal = undefined;
+    initTestTerminal(&term);
+    const key: Event = .{ .key = .{ .code = .{ .char = 'x' } } };
+    for (0..512) |_| try term.loop.postEvent(.{ .translated = key });
+
+    term.wake();
+    try std.testing.expectEqual(key, try term.nextEvent());
+    try std.testing.expectEqual(Event{ .background = {} }, try term.nextEvent());
+    try std.testing.expectEqual(WakeState.idle, term.wake_state);
+    try std.testing.expectEqual(Input{ .translated = key }, (term.loop.tryEvent() catch unreachable).?);
+}
+
+test "a full queue draining concurrently with wake always delivers the update" {
+    const Work = struct {
+        fn run(term: *Terminal) void {
+            term.wake();
+            term.loop.postEvent(.{ .translated = .{ .key = .{ .code = .end } } }) catch {};
+        }
+    };
+    for (0..16) |_| {
+        var term: Terminal = undefined;
+        initTestTerminal(&term);
+        const key: Event = .{ .key = .char('x') };
+        for (0..512) |_| try term.loop.postEvent(.{ .translated = key });
+        const worker = try std.Thread.spawn(.{}, Work.run, .{&term});
+        defer {
+            term.loop.queue.close(error.Closed);
+            worker.join();
+        }
+        var keys: usize = 0;
+        var wakes: usize = 0;
+        while (true) {
+            const event = try term.nextEvent();
+            if (event == .background) {
+                wakes += 1;
+            } else if (event.key.code == .end) {
+                break;
+            } else {
+                try std.testing.expectEqual(key, event);
+                keys += 1;
+            }
+        }
+        if (wakes == 0) {
+            try std.testing.expectEqual(Event{ .background = {} }, try term.nextEvent());
+            wakes += 1;
+        }
+        try std.testing.expectEqual(512, keys);
+        try std.testing.expectEqual(1, wakes);
+    }
+}
+
+test "an empty queue pending wake cannot acknowledge a later queued wake" {
+    var term: Terminal = undefined;
+    initTestTerminal(&term);
+    term.wake_state = .pending;
+    try std.testing.expectEqual(Event{ .background = {} }, try term.nextEvent());
+    term.wake();
+    term.wake();
+    try std.testing.expectEqual(Event{ .background = {} }, try term.nextEvent());
+    try std.testing.expect((try term.loop.tryEvent()) == null);
+}
+
+test "a wake after input queue closure is harmless" {
+    var term: Terminal = undefined;
+    initTestTerminal(&term);
+    term.loop.queue.close(error.Closed);
+    term.wake();
+    try std.testing.expectEqual(WakeState.idle, term.wake_state);
+    try std.testing.expectError(error.Closed, term.nextEvent());
 }
 
 test "terminal input distinguishes shortcuts, produced characters and non-character keys" {
