@@ -35,12 +35,12 @@ Proposed order, highest priority first. Items marked **Measure**, **Verify** or
 
 ## 3. Make saved and unsaved work recoverable
 
-- [ ] **Decide** how to recover dirty named and scratch buffers after terminal
+- [x] **Decide** how to recover dirty named and scratch buffers after terminal
   loss, a fatal redraw error or a crash. Test recovery without overwriting a
   newer disk version. [Application loop](src/tui/app.zig) · [Exit](src/main.zig)
-- [ ] **Decide** what durability a successful [write](src/buffer.zig) promises
+- [x] **Decide** what durability a successful [write](src/buffer.zig) promises
   across power loss, including file and directory synchronization failures.
-- [ ] **Decide** which metadata to preserve or warn about on replacement:
+- [x] **Decide** which metadata to preserve or warn about on replacement:
   ownership, hard links, special permission bits, ACLs and extended attributes.
   [File handling](docs/buffers.md#file-handling)
 - [x] Keep every replayable history state within Tree-sitter's offset limit
@@ -49,47 +49,47 @@ Proposed order, highest priority first. Items marked **Measure**, **Verify** or
 
 ## 4. Measure responsiveness and memory before optimizing
 
-- [ ] **Measure** long typing sessions, large deletes and undo/redo. Separate
+- [x] **Measure** long typing sessions, large deletes and undo/redo. Separate
   transaction overhead from retained text; decide whether to coalesce edits
   or limit [history](src/history.zig).
-- [ ] **Measure** typing, scrolling and vertical motion near the end of a long
+- [x] **Measure** typing, scrolling and vertical motion near the end of a long
   wrapped line. Isolate [column scans](src/width.zig), [wrap scans](src/layout.zig)
   and [word motions](src/document.zig).
-- [ ] **Measure** large-file open time, peak memory, incremental parsing and
+- [x] **Measure** large-file open time, peak memory, incremental parsing and
   cursor-only redraws. Separate [highlight queries](src/syntax.zig) and predicate
   copies from layout. [Existing performance note](docs/syntax.md#theme-and-syntax-colors)
-- [ ] **Measure** [literal search](src/search.zig) with large patterns and many
+- [x] **Measure** [literal search](src/search.zig) with large patterns and many
   [selections](src/selection.zig), plus anchor mapping across large edit batches.
-- [ ] **Measure** [file picker](src/tui/file_picker.zig) input latency and peak
+- [x] **Measure** [file picker](src/tui/file_picker.zig) input latency and peak
   memory during discovery, full reranking, preview changes and cancellation.
 
 ## 5. Settle interfaces before adding dependent features
 
-- [ ] **Decide** how user and agent edits share [undo history](docs/buffers.md#undo-history),
+- [x] **Decide** how user and agent edits share [undo history](docs/buffers.md#undo-history),
   including interleaved edits, partial failures and changes made during a search.
-- [ ] **Decide** how multiple [views](src/editor.zig) of one buffer affect focus,
+- [x] **Decide** how multiple [views](src/editor.zig) of one buffer affect focus,
   alternate-buffer history, picker targets and closing the last view.
-- [ ] Expose creation and removal of multiple cursors through the [keymap](src/keymap.zig).
-- [ ] **Decide** whether prompts and pickers should use the same [action](src/action.zig)
+- [x] Expose creation and removal of multiple cursors through the [keymap](src/keymap.zig).
+- [x] **Decide** whether prompts and pickers should use the same [action](src/action.zig)
   dispatch rules as other commands, including what happens to remaining actions
   when input focus changes. Clarify counts on both sides of a register name.
-- [ ] Review [task](src/task.zig) error reporting, cancellation, stable-address
+- [x] Review [task](src/task.zig) error reporting, cancellation, stable-address
   requirements and [Vaxis queue coupling](src/tui/terminal.zig) before adding
   more background producers.
 
 ## 6. Polish and release checks
 
-- [ ] Keep the [cursor visible](src/tui/renderer.zig) on a leading combining mark,
+- [x] Keep the [cursor visible](src/tui/renderer.zig) on a leading combining mark,
   including a line containing only zero-width characters.
-- [ ] **Verify** shifted punctuation and non-ASCII keys on terminals that omit
+- [x] **Verify** shifted punctuation and non-ASCII keys on terminals that omit
   text or alternate key codes. [Key translation](src/tui/terminal.zig)
-- [ ] Make unusual filenames distinguishable across both pickers, status and
+- [x] Make unusual filenames distinguishable across both pickers, status and
   messages. Check literal escape-looking names against [escaped labels](src/tui/file_picker.zig).
-- [ ] Clarify [preview](src/preview.zig) and [discovery](src/discovery.zig) feedback
+- [x] Clarify [preview](src/preview.zig) and [discovery](src/discovery.zig) feedback
   for prefix-only binary detection, failed syntax parsing and skipped directories.
-- [ ] **Decide** when to revisit [Unicode word classes](docs/text.md#document),
+- [x] **Decide** when to revisit [Unicode word classes](docs/text.md#document),
   [grapheme widths](docs/display.md#display-width), mixed line endings,
   [language support](docs/syntax.md#languages) and query predicates.
-- [ ] Before distribution, build from a clean [source package](build.zig.zon)
+- [x] Before distribution, build from a clean [source package](build.zig.zon)
   containing the vendored dependencies. Check that [installation](build.zig)
   includes the [zlob notice](LICENSES/zlob.txt) and other required notices.
