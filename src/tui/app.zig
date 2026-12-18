@@ -51,6 +51,9 @@ fn wakeTerminal(ptr: *anyopaque) void {
 }
 
 pub fn run(process: std.process.Init, editor: *fie.editor.Editor) !void {
+    var recovery = fie.recovery.Session.init(process.gpa, process.io, process.environ_map);
+    var clean_exit = false;
+    defer recovery.finish(editor, clean_exit);
     var term: terminal.Terminal = undefined;
     try term.init(process);
     defer term.deinit();
@@ -66,23 +69,75 @@ pub fn run(process: std.process.Init, editor: *fie.editor.Editor) !void {
     const depth = Depth.detect(&term.vx.caps, process.environ_map.get("TERM") orelse "");
     var renderer = Renderer.init(&fie.theme.night, depth);
     defer renderer.deinit(process.gpa);
+    // Never postpone an outstanding checkpoint when more input arrives.
+    // A deadline on the input wait handles idle editors without a worker.
+    const Clock = std.Io.Clock;
+    const interval: Clock.Duration = .{ .clock = .awake, .raw = .fromMilliseconds(500) };
+    var timeout: std.Io.Timeout = .none;
+    var warning: ?Message = null;
+    var started = Clock.Timestamp.now(process.io, .awake);
+    // Checkpoint before joining picker workers or tearing down the TTY.
+    errdefer recovery.flush(editor) catch {};
     while (true) {
-        const event = try term.nextEvent();
+        switch (editor.recovery_due) {
+            .idle => {},
+            .changed => if (timeout == .none) {
+                timeout = .{ .deadline = started.addDuration(interval) };
+            },
+            .cleanup => if (timeout == .none or started.compare(.lt, timeout.deadline)) {
+                timeout = .{ .deadline = started };
+            },
+        }
+        editor.recovery_due = .idle;
+        if (timeout == .deadline and Clock.Timestamp.now(process.io, .awake).compare(.gte, timeout.deadline)) {
+            const due = timeout.deadline;
+            timeout = .none;
+            recovery.flush(editor) catch {
+                timeout = .{ .deadline = .fromNow(process.io, interval) };
+            };
+            const late = Clock.Timestamp.now(process.io, .awake).compare(.gt, due.addDuration(interval));
+            // A checkpoint is not interactive input. Never replace a
+            // command error, and restore normal feedback after a retry.
+            const was_warned = warning != null;
+            warning = if (timeout != .none)
+                .{ .notice = "Recovery write failed. Save your work; retrying." }
+            else if (late)
+                .{ .notice = "Recovery checkpoint delayed." }
+            else
+                null;
+            if (warning == null and !was_warned) continue;
+            if (app.message != null and app.message.? == .err) continue;
+            const screen = term.window().screen;
+            if (app.focus == .picker or app.focus == .file_picker) {
+                const failed = app.focus == .file_picker and app.focus.file_picker.failure != null;
+                renderer.drawPickerNotice(screen, warning, failed);
+            } else renderer.drawBottom(screen, warning orelse app.message, app.overlay().prompt);
+            try term.present();
+        }
+        const event = term.nextEvent(timeout) catch |err| switch (err) {
+            error.Timeout => continue,
+            else => return err,
+        };
         const window = term.window();
         const screen = window.screen;
         app.area = renderer.area(screen);
+        started = Clock.Timestamp.now(process.io, .awake);
+        if (timeout == .none) warning = null;
         const quit = app.dispatch(event) catch |err| failed: {
             app.reportError(err);
             break :failed false;
         };
-        if (quit) return;
-
+        if (quit) {
+            clean_exit = true;
+            return;
+        }
         const overlay = app.overlay();
+        const feedback = if (app.message != null and app.message.? == .err) app.message else warning orelse app.message;
         const picker_focus = app.focus == .picker or app.focus == .file_picker;
         const picker_frame = picker_focus and event != .resize;
         if (!picker_frame) {
             if (screen.height >= 3 and app.bottom_only) {
-                renderer.drawBottom(screen, app.message, overlay.prompt);
+                renderer.drawBottom(screen, feedback, overlay.prompt);
             } else {
                 _ = frame.reset(.retain_capacity);
                 const viewport = app.viewport();
@@ -90,7 +145,7 @@ pub fn run(process: std.process.Init, editor: *fie.editor.Editor) !void {
                 app.area.fit(viewport);
                 app.reveal();
                 const name = try Renderer.bufferName(frame.allocator(), editor, id);
-                try renderer.draw(frame.allocator(), window, editor.view(id), viewport, name, app.message, overlay);
+                try renderer.draw(frame.allocator(), window, editor.view(id), viewport, name, feedback, overlay);
             }
         }
         if (app.focus == .picker) {
@@ -100,8 +155,8 @@ pub fn run(process: std.process.Init, editor: *fie.editor.Editor) !void {
             _ = popup.reset(.retain_capacity);
             try renderer.drawFilePicker(popup.allocator(), window, editor, &app.focus.file_picker, &app.prompt);
         }
-        if (picker_frame) {
-            const notice = if (app.message) |message| if (message == .notice) message else null else null;
+        if (picker_focus) {
+            const notice = if (feedback) |message| if (message == .notice) message else null else null;
             const failed = app.focus == .file_picker and app.focus.file_picker.failure != null;
             renderer.drawPickerNotice(screen, notice, failed);
         }

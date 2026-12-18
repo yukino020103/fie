@@ -146,7 +146,9 @@ terminal, dispatches events and reveals the cursor before drawing.
   UTF-8 in ground input becomes U+FFFD (typed in insert mode, unbound in
   normal mode), not a discard. Windows console input arrives as key
   records, not bytes, so these byte-level rules apply only on POSIX.
-- A transient read error waits 50 ms and retries; a disconnected terminal
-  ends the session with `TerminalDisconnected`.
+- A transient read error waits 50 ms and retries. On POSIX the editor
+  ignores `SIGHUP` so the terminal disconnect reaches the reader and the
+  application can attempt a [final checkpoint](buffers.md#recovery)
+  before exiting with `TerminalDisconnected`.
 - Keep the terminal in place from `init` through `deinit`. Deinitializing
   stops input, leaves the alternate screen and restores terminal settings.

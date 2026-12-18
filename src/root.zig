@@ -23,6 +23,7 @@ pub const layout = @import("layout.zig");
 pub const viewport = @import("viewport.zig");
 pub const language = @import("language.zig");
 pub const editor = @import("editor.zig");
+pub const recovery = @import("recovery.zig");
 pub const command = @import("command.zig");
 const std = @import("std");
 
@@ -53,5 +54,7 @@ test {
     _ = viewport;
     _ = language;
     _ = editor;
+    _ = @import("journal.zig");
+    _ = recovery;
     _ = command;
 }

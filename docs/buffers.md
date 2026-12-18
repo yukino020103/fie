@@ -49,6 +49,14 @@ The implementation and tests live together in
   addressed by a cursor at the end of the text in a selection set of its
   own, and recorded as an entry with no author. A new entry discards what
   could be redone, and the history has no size limit.
+  Keep insert sessions grouped without collapsing the individual
+  changes: anchor remapping and partial replay rely on their order.
+  Revisit compact storage before truncating undo. In a quick optimized
+  retention measurement, 512 one-byte
+  insertions held 66,048 bytes of text capacity and 107,936 bytes of
+  transaction and change capacity. A 64 KiB deletion in 32 chunks held
+  80,000 and 3,664 bytes respectively. These exclude snapshots, the
+  rope and allocator overhead.
 - **A set's edits are one undo step each, or join an open step.**
   `beginStep` opens a step for a selection set and `endStep` closes it.
   While it is open, each `edit` at the set joins the newest entry if that
@@ -63,6 +71,11 @@ The implementation and tests live together in
   author gets back its selections from before or after it, every other set
   is mapped, and the tree follows. With nothing to undo or redo, nothing
   happens.
+  The editor owner serializes edits; agents use separate selection sets,
+  not concurrent access to a buffer or a separate undo stack. During
+  [search](usage.md#literal-search), a version change invalidates the
+  preview. Confirmation recomputes from mapped selections; cancelling
+  restores the mapped scroll anchor without rolling back anyone's edits.
 - **Recording can't fail after an edit.** `edit` reserves room in the
   history, or in the entry it joins, and copies the author's selections
   before editing. A replay that fails partway keeps what it replayed,
@@ -88,6 +101,9 @@ Line endings live in [src/file.zig](../src/file.zig); opening and saving in
   back on saving. A file with mixed endings is held as it is, its `\r`
   characters included, so it saves unchanged. A converted file's byte
   offsets differ from the file on disk by one per line.
+  New breaks in mixed files use LF. Revisit this if users need explicit
+  conversion or preservation of a particular surrounding line's ending;
+  do not silently normalize an entire file on save.
 - **Saving adds a missing final line break.** As in Helix, non-empty text
   that doesn't end with LF first gets one, as an edit that every selection
   set and the syntax tree follow; the file then gets it in its line ending.
@@ -143,11 +159,39 @@ Line endings live in [src/file.zig](../src/file.zig); opening and saving in
   marks the text saved; a missing file is refused.
 - **Saving replaces the file whole.** The text goes to a temporary file in
   the same directory, which then replaces the file, so a failed save leaves
-  the file as it was and the buffer dirty. The file keeps its permissions;
-  a new file gets the default ones. Through a symlink, the link's target is
-  replaced and the link stays; saving through a symlink to a missing file
-  fails. The file's owner and any hard links are not kept. A successful
-  save marks the document saved.
+  the file as it was and the buffer dirty. Through a symlink, the link's
+  target is replaced and the link stays; saving through a symlink to a
+  missing file fails.
+- **`Written` means installed, not power-loss safe.** fie flushes its
+  writer before installation and marks the document saved on success.
+  It does not request a file or parent-directory sync, so it cannot
+  report sync failures. A power loss can lose the contents or the new
+  directory entry. A durable mode would need to stop on a file sync
+  failure before installation and distinguish a directory sync failure
+  after installation from a failed write: the new file is already visible.
+- **Replacement creates a new file.** On POSIX it keeps the ordinary
+  read, write and execute bits but drops setuid, setgid and sticky bits.
+  Ownership and group follow file creation rules. Other hard links still
+  name the old file. ACLs and extended attributes are not copied; directory
+  defaults can apply. If these matter, write a separate copy with `:w path`
+  and install it with a metadata-aware tool.
+
+## Recovery
+
+[Session](../src/recovery.zig) checkpoints changed buffers on the editor
+thread. The first edit schedules a 500 ms deadline that later keys don't
+postpone. Handled terminal or redraw failures trigger a final attempt.
+An abrupt process exit leaves only previously written data. This is not
+a power-loss guarantee. Saving, undoing back to the saved state or
+discarding a buffer retires its checkpoint.
+
+Each [journal](../src/journal.zig) starts with an atomic snapshot, then
+appends checksummed batches of replacements in application order. Replay
+stops at a torn or checksum-damaged tail. Edits are captured independently
+of undo entries, including applied parts of failed edits. A pending batch
+over 1 MiB or an allocation failure triggers a fresh snapshot instead.
+The journal compacts when appends would exceed the larger of the current
+document size and 1 MiB. See [recovery commands](usage.md#recovering-unsaved-text).
 
 ## Registers
 

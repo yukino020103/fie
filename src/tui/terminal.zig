@@ -644,7 +644,7 @@ pub const Terminal = struct {
 
     /// Vaxis owns the bounded queue. Its mutex also protects wake state so
     /// checking a pending wake and waiting for input is one atomic decision.
-    fn nextInput(self: *Terminal) !Input {
+    fn nextInput(self: *Terminal, timeout: std.Io.Timeout) !Input {
         const queue = &self.loop.queue;
         const io = self.loop.io;
         try queue.mutex.lock(io);
@@ -665,18 +665,18 @@ pub const Terminal = struct {
                 return .{ .background = {} };
             }
             if (queue.closed) |err| return err;
-            try queue.not_empty.wait(io, &queue.mutex);
+            try queue.not_empty.waitTimeout(io, &queue.mutex, timeout);
         }
     }
 
     /// Wait for the next supported event. Text and paste slices are borrowed
     /// until the next call or deinit. A resize replaces the screen before
     /// returning the new dimensions, including the initial terminal size.
-    pub fn nextEvent(self: *Terminal) !Event {
+    pub fn nextEvent(self: *Terminal, timeout: std.Io.Timeout) !Event {
         if (self.borrowed) |text| self.gpa.free(text);
         self.borrowed = null;
         const event: Event = while (true) {
-            switch (try self.nextInput()) {
+            switch (try self.nextInput(timeout)) {
                 .key_press => |key| {
                     const translated = self.translateOwned(key) catch {
                         break .{ .input_discarded = {} };
@@ -799,7 +799,7 @@ test "a worker wake reaches nextEvent without terminal input" {
     initTestTerminal(&term);
     const worker = try std.Thread.spawn(.{}, Work.run, .{&term});
     defer worker.join();
-    try std.testing.expectEqual(Event{ .background = {} }, try term.nextEvent());
+    try std.testing.expectEqual(Event{ .background = {} }, try term.nextEvent(.none));
     try std.testing.expect((term.loop.tryEvent() catch null) == null);
 }
 
@@ -808,7 +808,7 @@ test "repeated notifications coalesce while their wake is pending" {
     initTestTerminal(&term);
     term.wake();
     term.wake();
-    try std.testing.expectEqual(Event{ .background = {} }, try term.nextEvent());
+    try std.testing.expectEqual(Event{ .background = {} }, try term.nextEvent(.none));
     try std.testing.expect((term.loop.tryEvent() catch null) == null);
 }
 
@@ -819,8 +819,8 @@ test "a full input queue delivers one event before its pending wake" {
     for (0..512) |_| try term.loop.postEvent(.{ .translated = key });
 
     term.wake();
-    try std.testing.expectEqual(key, try term.nextEvent());
-    try std.testing.expectEqual(Event{ .background = {} }, try term.nextEvent());
+    try std.testing.expectEqual(key, try term.nextEvent(.none));
+    try std.testing.expectEqual(Event{ .background = {} }, try term.nextEvent(.none));
     try std.testing.expectEqual(WakeState.idle, term.wake_state);
     try std.testing.expectEqual(Input{ .translated = key }, (term.loop.tryEvent() catch unreachable).?);
 }
@@ -845,7 +845,7 @@ test "a full queue draining concurrently with wake always delivers the update" {
         var keys: usize = 0;
         var wakes: usize = 0;
         while (true) {
-            const event = try term.nextEvent();
+            const event = try term.nextEvent(.none);
             if (event == .background) {
                 wakes += 1;
             } else if (event.key.code == .end) {
@@ -856,7 +856,7 @@ test "a full queue draining concurrently with wake always delivers the update" {
             }
         }
         if (wakes == 0) {
-            try std.testing.expectEqual(Event{ .background = {} }, try term.nextEvent());
+            try std.testing.expectEqual(Event{ .background = {} }, try term.nextEvent(.none));
             wakes += 1;
         }
         try std.testing.expectEqual(512, keys);
@@ -868,11 +868,20 @@ test "an empty queue pending wake cannot acknowledge a later queued wake" {
     var term: Terminal = undefined;
     initTestTerminal(&term);
     term.wake_state = .pending;
-    try std.testing.expectEqual(Event{ .background = {} }, try term.nextEvent());
+    try std.testing.expectEqual(Event{ .background = {} }, try term.nextEvent(.none));
     term.wake();
     term.wake();
-    try std.testing.expectEqual(Event{ .background = {} }, try term.nextEvent());
+    try std.testing.expectEqual(Event{ .background = {} }, try term.nextEvent(.none));
     try std.testing.expect((try term.loop.tryEvent()) == null);
+}
+
+test "an idle input deadline leaves the queue ready for further events" {
+    var term: Terminal = undefined;
+    initTestTerminal(&term);
+    const deadline = std.Io.Clock.Timestamp.now(std.testing.io, .awake);
+    try std.testing.expectError(error.Timeout, term.nextEvent(.{ .deadline = deadline }));
+    term.wake();
+    try std.testing.expectEqual(Event{ .background = {} }, try term.nextEvent(.none));
 }
 
 test "a wake after input queue closure is harmless" {
@@ -881,7 +890,7 @@ test "a wake after input queue closure is harmless" {
     term.loop.queue.close(error.Closed);
     term.wake();
     try std.testing.expectEqual(WakeState.idle, term.wake_state);
-    try std.testing.expectError(error.Closed, term.nextEvent());
+    try std.testing.expectError(error.Closed, term.nextEvent(.none));
 }
 
 test "terminal input distinguishes shortcuts, produced characters and non-character keys" {
@@ -1412,7 +1421,7 @@ test "key text allocation failure is reported as discarded input" {
     var sink: InputSink = .{ .term = &term };
     try sink.emit(.{ .key_press = .{ .codepoint = vaxis.Key.multicodepoint, .text = "e\u{301}" } });
 
-    try std.testing.expectEqual(Event{ .input_discarded = {} }, try term.nextEvent());
+    try std.testing.expectEqual(Event{ .input_discarded = {} }, try term.nextEvent(.none));
     try std.testing.expect((term.loop.tryEvent() catch null) == null);
 }
 
@@ -1503,11 +1512,11 @@ test "consecutive discards coalesce until consumed" {
     try sink.discarded();
     try sink.discarded();
 
-    try std.testing.expectEqual(Event{ .input_discarded = {} }, try term.nextEvent());
+    try std.testing.expectEqual(Event{ .input_discarded = {} }, try term.nextEvent(.none));
     try std.testing.expect((term.loop.tryEvent() catch null) == null);
 
     try sink.discarded();
-    try std.testing.expectEqual(Event{ .input_discarded = {} }, try term.nextEvent());
+    try std.testing.expectEqual(Event{ .input_discarded = {} }, try term.nextEvent(.none));
     try std.testing.expect((term.loop.tryEvent() catch null) == null);
 }
 

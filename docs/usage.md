@@ -19,6 +19,28 @@ reports its path and exits before entering terminal mode. See `fie --help`.
   the last row; messages last until the next input. On a two-row screen
   they replace status, and on a one-row screen they replace text.
 
+### Recovering unsaved text
+
+On POSIX, fie writes private recovery files for dirty buffers, including
+scratch buffers. Look under `$XDG_STATE_HOME/fie/recovery` or, by default,
+`~/.local/state/fie/recovery`. Each session has a separate `session-*`
+directory containing `<buffer-number>.fie` checkpoints. Set
+`FIE_RECOVERY_DIR` to an absolute path to choose a different directory.
+These files contain **unencrypted text**, possibly including deleted
+text. To disable recovery for sensitive work, use `FIE_RECOVERY_DIR='' fie`.
+
+After a crash, open a checkpoint with `fie --recover path/to/1.fie`.
+This creates an **unsaved scratch buffer**. Inspect it and use `:w new-path`
+to save a separate copy. Neither the original file nor the checkpoint
+is overwritten. Delete the old checkpoint yourself once you're done.
+Recovery restores text, not undo history, selections or file settings.
+
+The target is at most one second of lost edits with healthy I/O, not a
+guarantee. A crash before the first checkpoint can lose all changes.
+Slow storage or a long command can delay a checkpoint. Save explicitly
+if fie reports lag or a write failure. A normal quit, including `:q!`,
+cleans up this session's checkpoints. See [recovery](buffers.md#recovery).
+
 ## Modes and movement
 
 Press `i` to insert, `Esc` for normal mode and `v` to select. Move with

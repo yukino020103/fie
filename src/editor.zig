@@ -64,6 +64,7 @@ pub const Editor = struct {
     /// The view keys go to; null when no view is open.
     focused: ?ViewId = null,
     previous: ?ViewId = null,
+    recovery_due: Buffer.RecoveryDue = .idle,
 
     /// Keep the editor in place after `init`: its views point into it.
     pub fn init(gpa: Allocator, io: std.Io, dir: std.Io.Dir, map: *const Keymap) Editor {
@@ -145,6 +146,7 @@ pub const Editor = struct {
         const id: ViewId = @fromBackingInt(self.next_view_id);
         self.next_buffer_id += 1;
         self.next_view_id += 1;
+        buffer.recovery_due = &self.recovery_due;
         self.buffers.putAssumeCapacityNoClobber(buffer_id, buffer);
         self.views.putAssumeCapacityNoClobber(id, .{ .ptr = view_ptr, .buffer_id = buffer_id });
         self.focus(id);
@@ -299,6 +301,7 @@ pub const Editor = struct {
                 self.files.swapRemoveAt(index);
             }
             _ = self.buffers.orderedRemove(entry.buffer_id);
+            self.recovery_due = .cleanup;
             buffer.deinit();
             self.gpa.destroy(buffer);
         }

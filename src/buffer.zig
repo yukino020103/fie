@@ -123,6 +123,12 @@ pub const Buffer = struct {
     /// The edits being made, kept between edits for their capacity.
     tx: Transaction,
     history: History,
+    /// Dormant until the first recovery snapshot. Records applied edits,
+    /// including replay, before their transaction is reused or moved.
+    journal: @import("journal.zig").Journal = .{},
+    /// Editor-owned scheduling flag, shared by all its buffers. No scan
+    /// of other buffers is needed on a keystroke or focus change.
+    recovery_due: ?*RecoveryDue = null,
     /// Where `save` writes; null for a buffer made without a file.
     location: ?Location,
     /// The line ending of the file, which `save` writes back.
@@ -153,6 +159,7 @@ pub const Buffer = struct {
     };
 
     pub const SaveMode = enum { check, overwrite };
+    pub const RecoveryDue = enum { idle, changed, cleanup };
 
     /// Hold `text`, which must be valid UTF-8, with no selection sets and no
     /// file. `grammar`, when given, must outlive the buffer.
@@ -256,13 +263,17 @@ pub const Buffer = struct {
         if (permissions) |old| {
             if (old.readOnly()) return error.AccessDenied;
             try location.dir.access(io, target, .{ .write = true });
+            // The replacement belongs to its creator. Never transfer a
+            // set-id privilege (or sticky bit) to the new inode.
+            if (@hasDecl(std.Io.File.Permissions, "toMode"))
+                permissions = .fromMode(old.toMode() & 0o777);
         }
         var atomic = try location.dir.createFileAtomic(io, target, .{
             .replace = !create,
             .permissions = permissions orelse .default_file,
         });
         defer atomic.deinit(io);
-        // Creating applies the umask; give the file its old permissions exactly.
+        // Undo the umask for ordinary permission bits.
         if (permissions) |kept| try atomic.file.setPermissions(io, kept);
 
         try self.writeText(io, atomic.file);
@@ -510,6 +521,7 @@ pub const Buffer = struct {
     }
 
     fn markSaved(self: *Buffer) void {
+        if (self.recovery_due) |due| due.* = .cleanup;
         self.document.markSaved();
         self.history.saved = self.history.position;
         // Growing the entry the text was saved at would make undoing back
@@ -518,6 +530,7 @@ pub const Buffer = struct {
     }
 
     pub fn deinit(self: *Buffer) void {
+        self.journal.reset(self.gpa);
         for (self.selection_sets.values()) |*set| set.selections.deinit(self.gpa);
         self.selection_sets.deinit(self.gpa);
         self.anchors.deinit(self.gpa);
@@ -749,7 +762,10 @@ pub const Buffer = struct {
             .undo => self.history.position -= 1,
             .redo => self.history.position += 1,
         }
-        if (self.history.saved == self.history.position) self.document.markSaved();
+        if (self.history.saved == self.history.position) {
+            self.document.markSaved();
+            if (self.recovery_due) |due| due.* = .cleanup;
+        }
     }
 
     /// Make every open step's next edit start a new history entry.
@@ -778,6 +794,10 @@ pub const Buffer = struct {
     /// All anchors and the syntax tree follow every edit. Only the author's
     /// selections are exempt: the edit placed them itself.
     fn follow(self: *Buffer, author: ?SelectionSetId) void {
+        self.journal.record(self.gpa, &self.tx);
+        if (self.recovery_due) |due| {
+            if (due.* == .idle and self.tx.changes.items.len != 0) due.* = .changed;
+        }
         for (self.anchors.values()) |*at| at.* = selection.mapAnchor(at.*, self.tx.changes.items);
         for (self.selection_sets.keys(), self.selection_sets.values()) |id, *set| {
             if (author != null and id == author.?) continue;
@@ -1314,6 +1334,23 @@ test "Buffer saving keeps permissions and symlinks" {
     const saved = try readBack(tmp.dir, "real.txt");
     defer gpa.free(saved);
     try std.testing.expectEqualStrings("ba\n", saved);
+}
+
+test "replacement preserves executable access but drops special mode bits" {
+    if (!@hasDecl(std.Io.File.Permissions, "toMode")) return error.SkipZigTest;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "real", .data = "old\n" });
+    try tmp.dir.symLink(io, "real", "alias", .{});
+    for ([_][]const u8{ "real", "alias" }) |path| {
+        try tmp.dir.setFilePermissions(io, "real", .fromMode(0o7751), .{});
+        var buf = try openFile(std.testing.allocator, io, tmp.dir, path, null);
+        defer buf.deinit();
+        try buf.save(io, .check);
+        const stat = try tmp.dir.statFile(io, "real", .{});
+        try std.testing.expectEqual(0o751, stat.permissions.toMode() & 0o7777);
+    }
 }
 
 test "save refuses a retargeted symlink" {
