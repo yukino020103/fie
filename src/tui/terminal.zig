@@ -36,17 +36,34 @@ const Frame = union(enum) {
     wait,
     /// More bytes are needed for a CSI or string that can fill the buffer.
     incomplete: DiscardKind,
+    /// More bytes are needed for an X10 mouse report; the poll timeout
+    /// discards the partial report.
+    x10_wait,
     /// A malformed or aborted unit to skip without parsing.
     discard: usize,
-    /// A complete unit to parse; `pass` may include one lookahead byte.
-    unit: struct { len: usize, pass: usize },
+    /// A complete unit to parse.
+    unit: usize,
 };
 
-fn whole(len: usize) Frame {
-    return .{ .unit = .{ .len = len, .pass = len } };
+/// Frame a legacy X10 mouse report, `ESC [ M Cb Cx Cy`. A payload byte below
+/// 0x20 must not reach Vaxis, which subtracts 32 from the position bytes.
+fn frameX10(input: []const u8) Frame {
+    std.debug.assert(input.len >= 3 and input[0] == 0x1b and input[1] == '[' and input[2] == 'M');
+    var malformed = false;
+    var i: usize = 3;
+    while (i < input.len and i < 6) : (i += 1) {
+        const b = input[i];
+        if (b == 0x1b) return .{ .discard = i };
+        if (b == 0x18 or b == 0x1a) return .{ .discard = i + 1 };
+        if (b < 0x20) malformed = true;
+    }
+    if (input.len < 6) return .x10_wait;
+    if (malformed) return .{ .discard = 6 };
+    return .{ .unit = 6 };
 }
 
 fn frameCsi(input: []const u8) Frame {
+    if (input.len >= 3 and input[2] == 'M') return frameX10(input);
     var ignore = false;
     var i: usize = 2;
     while (i < input.len) : (i += 1) {
@@ -54,7 +71,7 @@ fn frameCsi(input: []const u8) Frame {
         if (b == 0x1b) return .{ .discard = i };
         if (b == 0x18 or b == 0x1a) return .{ .discard = i + 1 };
         if (b >= 0x40 and b <= 0x7e)
-            return if (ignore) .{ .discard = i + 1 } else whole(i + 1);
+            return if (ignore) .{ .discard = i + 1 } else .{ .unit = i + 1 };
         if (b >= 0x20 and b <= 0x3f) continue;
         ignore = true;
     }
@@ -65,11 +82,11 @@ fn frameString(input: []const u8, kind: DiscardKind) Frame {
     var i: usize = 2;
     while (i < input.len) : (i += 1) {
         const b = input[i];
-        if (kind == .osc and b == 0x07) return whole(i + 1);
+        if (kind == .osc and b == 0x07) return .{ .unit = i + 1 };
         if (b == 0x18 or b == 0x1a) return .{ .discard = i + 1 };
         if (b == 0x1b) {
             if (i + 1 >= input.len) return .{ .incomplete = kind };
-            if (input[i + 1] == '\\') return whole(i + 2);
+            if (input[i + 1] == '\\') return .{ .unit = i + 2 };
             return .{ .discard = i };
         }
     }
@@ -87,19 +104,20 @@ fn frameEscape(input: []const u8) Frame {
             // Another sequence or a cancel interrupts it, as in CSI.
             0x1b => .{ .discard = 2 },
             0x18, 0x1a => .{ .discard = 3 },
-            else => whole(3),
+            else => .{ .unit = 3 },
         },
         // Wait to tell Alt-Esc from an alt-prefixed CSI or SS3.
         0x1b => if (input.len == 2) .wait else if (input[2] == '[' or input[2] == 'O')
             switch (frameEscape(input[1..])) {
                 .wait => .wait,
                 .incomplete => |kind| .{ .incomplete = kind },
+                .x10_wait => .x10_wait,
                 .discard => |len| .{ .discard = len + 1 },
-                .unit => |u| .{ .unit = .{ .len = u.len + 1, .pass = u.pass + 1 } },
+                .unit => |len| .{ .unit = len + 1 },
             }
         else
-            whole(2),
-        else => whole(2),
+            .{ .unit = 2 },
+        else => .{ .unit = 2 },
     };
 }
 
@@ -116,6 +134,9 @@ const Decoder = struct {
     esc_at: ?usize = null,
     clean_end: usize = 0,
     scan_examined: usize = 0,
+    /// Set when `process` stops at a partial X10 mouse report. Its timeout
+    /// applies under every keyboard protocol, unlike the Escape wait.
+    x10_waiting: bool = false,
     /// Pieces of a paste that Vaxis delivered before its end marker.
     paste_text: std.ArrayList(u8) = .empty,
 
@@ -203,6 +224,7 @@ const Decoder = struct {
     /// Parse pending input, returning whether the next byte or the poll
     /// timeout can complete a pending escape unit.
     fn process(self: *Decoder, sink: anytype, hold_escape: bool, timed_out: bool) !bool {
+        self.x10_waiting = false;
         var pos: usize = 0;
         var awaiting = false;
         scan: while (pos < self.pending) {
@@ -293,12 +315,8 @@ const Decoder = struct {
                     continue;
                 };
                 if (result.n == 0) {
-                    if (!timed_out) {
-                        awaiting = true;
-                        break :scan;
-                    }
-                    try self.reject(sink, &pos, 2);
-                    continue;
+                    awaiting = false;
+                    break :scan;
                 }
                 if (result.event) |event| try sink.emit(event);
                 pos += result.n;
@@ -317,16 +335,29 @@ const Decoder = struct {
                         pos += 2;
                         continue;
                     }
-                    break :frame_wait whole(2);
+                    break :frame_wait .{ .unit = 2 };
                 },
                 else => |frame| frame,
             };
             switch (frame) {
                 .wait => unreachable,
                 .incomplete => |kind| {
+                    const trailing_esc = (kind == .osc or kind == .string) and input[input.len - 1] == 0x1b;
                     if (input.len != self.bytes.len) {
-                        awaiting = false;
-                        break :scan;
+                        if (!trailing_esc) {
+                            awaiting = false;
+                            break :scan;
+                        }
+                        // A trailing ESC could start ST or be a lone Esc key.
+                        if (!timed_out) {
+                            awaiting = true;
+                            break :scan;
+                        }
+                        // The string was interrupted: discard its bytes and
+                        // deliver ESC as its own key.
+                        try sink.discarded();
+                        pos = self.pending - 1;
+                        continue;
                     }
                     self.discard = kind;
                     try sink.discarded();
@@ -337,22 +368,33 @@ const Decoder = struct {
                     }
                     continue;
                 },
+                .x10_wait => {
+                    if (!timed_out) {
+                        awaiting = true;
+                        self.x10_waiting = true;
+                        break :scan;
+                    }
+                    // A partial X10 report timed out; never type its bytes.
+                    try sink.discarded();
+                    pos = self.pending;
+                    continue;
+                },
                 .discard => |len| {
                     try sink.discarded();
                     pos += len;
                     continue;
                 },
-                .unit => |u| {
-                    const result = self.parser.parse(input[0..u.pass], self.allocator) catch {
-                        try self.reject(sink, &pos, u.len);
+                .unit => |len| {
+                    const result = self.parser.parse(input[0..len], self.allocator) catch {
+                        try self.reject(sink, &pos, len);
                         continue;
                     };
-                    if (result.n != u.len) {
-                        try self.reject(sink, &pos, u.len);
+                    if (result.n != len) {
+                        try self.reject(sink, &pos, len);
                         continue;
                     }
                     if (result.event) |event| try sink.emit(event);
-                    pos += u.len;
+                    pos += len;
                     continue;
                 },
             }
@@ -528,8 +570,9 @@ pub const Terminal = struct {
             decoder.pending += n;
             if (try decoder.process(&sink, true, false)) {
                 // In Kitty mode Esc itself is CSI 27 u. A lone ESC must
-                // begin a sequence, however late the next byte arrives.
-                if (!self.kitty.load(.acquire)) {
+                // begin a sequence, however late the next byte arrives. A
+                // partial mouse report still times out.
+                if (decoder.x10_waiting or !self.kitty.load(.acquire)) {
                     var fds = [1]std.posix.pollfd{.{
                         .fd = self.tty.fd.handle,
                         .events = std.posix.POLL.IN,
@@ -1098,6 +1141,142 @@ test "framed OSC completes when ST is split across chunks" {
     try std.testing.expectEqual(@as(usize, 0), sink.discards);
 }
 
+test "X10 mouse reports are skipped whole and never typed" {
+    const gpa = std.testing.allocator;
+    var decoder = Decoder.init(gpa, null);
+    defer decoder.deinit();
+    var sink: TestSink = .{ .gpa = gpa };
+    defer sink.deinit();
+
+    _ = try decoder.feed("\x1b[M !\"", &sink, false);
+    try expectKeys(&sink, &.{});
+    try std.testing.expectEqual(@as(usize, 0), sink.discards);
+    _ = try decoder.feed("j", &sink, false);
+    try expectKeys(&sink, &.{Key.char('j')});
+
+    sink.keys.clearRetainingCapacity();
+    for ("\x1b[M !\"") |byte| _ = try decoder.feed(&.{byte}, &sink, true);
+    try expectKeys(&sink, &.{});
+    try std.testing.expectEqual(@as(usize, 0), sink.discards);
+    _ = try decoder.feed("j", &sink, false);
+    try expectKeys(&sink, &.{Key.char('j')});
+
+    // Alt-prefixed X10 reports behave the same.
+    sink.keys.clearRetainingCapacity();
+    _ = try decoder.feed("\x1b\x1b[M !\"", &sink, false);
+    try expectKeys(&sink, &.{});
+    try std.testing.expectEqual(@as(usize, 0), sink.discards);
+    _ = try decoder.feed("j", &sink, false);
+    try expectKeys(&sink, &.{Key.char('j')});
+
+    sink.keys.clearRetainingCapacity();
+    for ("\x1b\x1b[M !\"") |byte| _ = try decoder.feed(&.{byte}, &sink, true);
+    try expectKeys(&sink, &.{});
+    try std.testing.expectEqual(@as(usize, 0), sink.discards);
+    _ = try decoder.feed("j", &sink, false);
+    try expectKeys(&sink, &.{Key.char('j')});
+}
+
+test "X10 mouse report with a low payload byte is discarded once" {
+    const gpa = std.testing.allocator;
+    var decoder = Decoder.init(gpa, null);
+    defer decoder.deinit();
+    var sink: TestSink = .{ .gpa = gpa };
+    defer sink.deinit();
+
+    _ = try decoder.feed("\x1b[M\x00 !", &sink, false);
+    try expectKeys(&sink, &.{});
+    try std.testing.expectEqual(@as(usize, 1), sink.discards);
+    _ = try decoder.feed("j", &sink, false);
+    try expectKeys(&sink, &.{Key.char('j')});
+    try std.testing.expectEqual(@as(usize, 1), sink.discards);
+}
+
+test "CAN ends a malformed X10 mouse report before later keys" {
+    const gpa = std.testing.allocator;
+    var decoder = Decoder.init(gpa, null);
+    defer decoder.deinit();
+    var sink: TestSink = .{ .gpa = gpa };
+    defer sink.deinit();
+
+    _ = try decoder.feed("\x1b[M\x00\x18j", &sink, false);
+    try expectKeys(&sink, &.{Key.char('j')});
+    try std.testing.expectEqual(@as(usize, 1), sink.discards);
+}
+
+test "only a partial X10 mouse report asks for its timeout under every protocol" {
+    const gpa = std.testing.allocator;
+    var decoder = Decoder.init(gpa, null);
+    defer decoder.deinit();
+    var sink: TestSink = .{ .gpa = gpa };
+    defer sink.deinit();
+
+    try std.testing.expect(try decoder.feed("\x1b[M ", &sink, true));
+    try std.testing.expect(decoder.x10_waiting);
+    _ = try decoder.feed(&.{}, &sink, false);
+    try std.testing.expect(!decoder.x10_waiting);
+    try std.testing.expect(try decoder.feed("\x1b", &sink, true));
+    try std.testing.expect(!decoder.x10_waiting);
+}
+
+test "poll timeout discards a partial X10 mouse report without typing it" {
+    const gpa = std.testing.allocator;
+    var decoder = Decoder.init(gpa, null);
+    defer decoder.deinit();
+    var sink: TestSink = .{ .gpa = gpa };
+    defer sink.deinit();
+
+    try std.testing.expect(try decoder.feed("\x1b[M ", &sink, false));
+    _ = try decoder.feed(&.{}, &sink, false);
+    try expectKeys(&sink, &.{});
+    try std.testing.expectEqual(@as(usize, 1), sink.discards);
+    _ = try decoder.feed("j", &sink, false);
+    try expectKeys(&sink, &.{Key.char('j')});
+    try std.testing.expectEqual(@as(usize, 1), sink.discards);
+}
+
+test "Alt with a split UTF-8 character waits without a timeout" {
+    const gpa = std.testing.allocator;
+    var decoder = Decoder.init(gpa, null);
+    defer decoder.deinit();
+    var sink: TestSink = .{ .gpa = gpa };
+    defer sink.deinit();
+
+    try std.testing.expect(!try decoder.feed("\x1b\xc3", &sink, false));
+    _ = try decoder.feed(&.{}, &sink, false);
+    try expectKeys(&sink, &.{});
+    try std.testing.expectEqual(@as(usize, 0), sink.discards);
+    _ = try decoder.feed("\xa9", &sink, false);
+    try expectKeys(&sink, &.{Key.altChar('\u{e9}')});
+    try std.testing.expectEqual(@as(usize, 0), sink.discards);
+}
+
+test "poll timeout ends an unfinished OSC at a trailing ESC" {
+    const gpa = std.testing.allocator;
+    var decoder = Decoder.init(gpa, null);
+    defer decoder.deinit();
+    var sink: TestSink = .{ .gpa = gpa };
+    defer sink.deinit();
+
+    try std.testing.expect(try decoder.feed("\x1b]0;title\x1b", &sink, false));
+    _ = try decoder.feed(&.{}, &sink, false);
+    try expectKeys(&sink, &.{.{ .code = .escape }});
+    try std.testing.expectEqual(@as(usize, 1), sink.discards);
+}
+
+test "poll timeout ends an unfinished DCS at a trailing ESC" {
+    const gpa = std.testing.allocator;
+    var decoder = Decoder.init(gpa, null);
+    defer decoder.deinit();
+    var sink: TestSink = .{ .gpa = gpa };
+    defer sink.deinit();
+
+    try std.testing.expect(try decoder.feed("\x1bPabc\x1b", &sink, false));
+    _ = try decoder.feed(&.{}, &sink, false);
+    try expectKeys(&sink, &.{.{ .code = .escape }});
+    try std.testing.expectEqual(@as(usize, 1), sink.discards);
+}
+
 test "a framed OSC that fails to allocate is discarded whole and later keys work" {
     const gpa = std.testing.allocator;
     var failing = std.testing.FailingAllocator.init(gpa, .{ .fail_index = 0 });
@@ -1170,7 +1349,9 @@ test "parser allocation failure resets state and later keys work" {
 fn feedSplitPaste(decoder: *Decoder, sink: *TestSink) !void {
     decoder.parser.paste_limit = 4;
     _ = try decoder.feed("\x1b[200~", sink, false);
-    for ("abc\u{e9}\r\nxyz\r\n") |byte| _ = try decoder.feed(&.{byte}, sink, false);
+    // Offsets from the paste body start: `é` spans pieces 0|1 at 3|4, and
+    // the first CRLF spans pieces 1|2 at 7|8.
+    for ("abc\u{e9}xy\r\nz\r\n") |byte| _ = try decoder.feed(&.{byte}, sink, false);
     _ = try decoder.feed("\x1b[201~j", sink, false);
 }
 
@@ -1182,7 +1363,7 @@ test "a paste Vaxis splits into pieces arrives as one paste" {
     defer sink.deinit();
     try feedSplitPaste(&decoder, &sink);
     try std.testing.expectEqual(1, sink.pastes.items.len);
-    try std.testing.expectEqualStrings("abc\u{e9}\r\nxyz\r\n", sink.pastes.items[0]);
+    try std.testing.expectEqualStrings("abc\u{e9}xy\r\nz\r\n", sink.pastes.items[0]);
     try expectKeys(&sink, &.{Key.char('j')});
     try std.testing.expectEqual(0, sink.discards);
 }

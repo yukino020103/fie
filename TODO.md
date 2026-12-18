@@ -30,7 +30,7 @@ Proposed order, highest priority first. Items marked **Measure**, **Verify** or
   modes, selection placement, undo and [prompt input](src/tui/app.zig).
 - [x] Reject invalid pasted text without closing a [prompt or picker](src/tui/app.zig)
   or losing the existing query, cursor and selection.
-- [ ] Bound [counted paste and replace](src/view.zig) work for empty register
+- [x] Bound [counted paste and replace](src/view.zig) work for empty register
   values. Check saturated counts and reject oversized results before copying.
 
 ## 3. Make saved and unsaved work recoverable

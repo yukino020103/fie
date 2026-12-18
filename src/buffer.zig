@@ -32,6 +32,10 @@ const reload_diff_limit = 10_000;
 /// Tree-sitter's offset limit.
 const tree_sitter_limit: usize = std.math.maxInt(u32);
 
+/// The longest document a counted paste or replace may produce, in any
+/// buffer. Checked before the repeated text is built.
+pub const repeat_limit = tree_sitter_limit;
+
 /// One selection set in a `Buffer`. Ids are never reused.
 pub const SelectionSetId = enum(u32) { _ };
 

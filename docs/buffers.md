@@ -31,7 +31,8 @@ The implementation and tests live together in
   the tree never falls behind the document. `saveAs` with a language fails
   the same way before writing when the document or any state its undo
   history can replay is that long. A buffer without a language has no
-  such limit, and no highlights.
+  highlights and no such limit, except for a [counted paste or
+  replace](#registers).
 - **One allocator.** A `Buffer` keeps the allocator it was given and uses
   it for the document, selection sets, anchors, transaction and history.
 
@@ -168,5 +169,15 @@ yanking and pasting are in [src/view.zig](../src/view.zig).
 - **Replace swaps each non-empty selection's text** for the values, in the
   same order and with a count as paste (`R`); empty selections get none,
   and the new text stays selected.
+- **A paste or replace with a count above 1 keeps every buffer under
+  4 GiB.** It repeats only the values its selections use: one per
+  selection for paste, one per non-empty selection for replace. Before
+  building the repeated text it fails with `DocumentTooLarge`, changing
+  nothing, if giving every selection, empty ones included, the longest
+  used value that many times could pass 4 GiB, with or without a
+  language; this is the bound the edit itself checks. Empty values
+  are never copied, so a huge count with them does no work. Without a
+  count, or with a count of 1, nothing is repeated and only the language
+  limit applies.
 - **Yanking, deleting, pasting and replacing leave select mode,** as in
   Helix.

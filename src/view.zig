@@ -265,8 +265,12 @@ pub const View = struct {
         const linewise = for (values) |value| {
             if (std.mem.endsWith(u8, value, "\n")) break true;
         } else false;
+        // Values past the selection count are never used; don't repeat them.
+        const selections = self.selectionSet().items.items.len;
+        const used = values[0..@min(values.len, selections)];
+        if (!self.repeatFits(used, count, selections, buffer_module.repeat_limit)) return error.DocumentTooLarge;
         const gpa = self.buffer.gpa;
-        var repeated: Repeated = try .init(gpa, values, count);
+        var repeated: Repeated = try .init(gpa, used, count);
         defer repeated.deinit(gpa);
         try self.buffer.edit(self.selections, .{
             .address = switch (where) {
@@ -285,10 +289,18 @@ pub const View = struct {
     fn replace(self: *View, name: u21, count: usize) !void {
         const values = self.registers.get(name);
         if (values.len == 0) return;
-        const gpa = self.buffer.gpa;
-        var repeated: Repeated = try .init(gpa, values, count);
-        defer repeated.deinit(gpa);
         const items = self.selectionSet().items.items;
+        // Only non-empty selections take values, so only that many are used.
+        var filled: usize = 0;
+        for (items) |sel| filled += @intFromBool(!sel.isEmpty());
+        if (filled == 0) return;
+        const used = values[0..@min(values.len, filled)];
+        // The edit bounds growth by every selection, empty ones included;
+        // check the same bound before anything is allocated.
+        if (!self.repeatFits(used, count, items.len, buffer_module.repeat_limit)) return error.DocumentTooLarge;
+        const gpa = self.buffer.gpa;
+        var repeated: Repeated = try .init(gpa, used, count);
+        defer repeated.deinit(gpa);
         const texts = try gpa.alloc([]const u8, items.len);
         defer gpa.free(texts);
         var next: usize = 0;
@@ -301,6 +313,20 @@ pub const View = struct {
             next += 1;
         }
         try self.buffer.edit(self.selections, .{ .address = .selection, .text = .{ .each = texts } });
+    }
+
+    /// Whether giving `targets` selections the longest of `values` `count`
+    /// times, plus a line break, keeps the document within `limit` bytes.
+    /// A count of 1 copies nothing and is left to the edit.
+    fn repeatFits(self: *const View, values: []const []const u8, count: usize, targets: usize, limit: usize) bool {
+        if (count == 1) return true;
+        var longest: usize = 0;
+        for (values) |value| longest = @max(longest, value.len);
+        const each = std.math.mul(usize, longest, count) catch return false;
+        const per = std.math.add(usize, each, 1) catch return false;
+        const growth = std.math.mul(usize, per, targets) catch return false;
+        const length = std.math.add(usize, self.buffer.document.len(), growth) catch return false;
+        return length <= limit;
     }
 
     /// See `action.ViewAction.append`. The line break is the view's own
@@ -379,6 +405,10 @@ const Repeated = struct {
         const list = try gpa.alloc([]const u8, values.len);
         var at: usize = 0;
         for (values, list) |value, *item| {
+            if (value.len == 0) {
+                item.* = "";
+                continue;
+            }
             const start = at;
             for (0..count) |_| {
                 @memcpy(bytes[at..][0..value.len], value);
@@ -1261,6 +1291,107 @@ test "View yanks and pastes after and before" {
     try press(&view, "u2p");
     try expectText(&buffer, "one one one two three");
     try expectSelections(&view, &.{.{ .anchor = 4, .head = 12 }});
+}
+
+test "View bounds counted paste and replace before copying anything" {
+    const gpa = std.testing.allocator;
+    var failing = std.testing.FailingAllocator.init(gpa, .{});
+    var buffer = try Buffer.init(failing.allocator(), "ab", null);
+    defer buffer.deinit();
+    var registers: Registers = .init(gpa);
+    defer registers.deinit();
+    var state: search.Search = .{ .gpa = gpa };
+    defer state.deinit();
+    var view = try View.init(&buffer, .{ .anchor = 0, .head = 1 }, &keymap.default, &registers, &state);
+    defer view.deinit();
+    const saturated = std.math.maxInt(usize);
+
+    // One byte fits the size arithmetic; two overflow it. Neither copies.
+    for ([_][]const u8{ "x", "xy" }) |value| {
+        try setRegister(&registers, Registers.default, &.{value});
+        for ([_]u8{ 'p', 'R' }) |key| {
+            const allocations = failing.allocations;
+            view.count = saturated;
+            try std.testing.expectError(error.DocumentTooLarge, press(&view, &.{key}));
+            try std.testing.expectEqual(allocations, failing.allocations);
+            try expectText(&buffer, "ab");
+            try expectSelections(&view, &.{.{ .anchor = 0, .head = 1 }});
+            try std.testing.expectEqual(null, view.count);
+        }
+    }
+
+    // An empty value is never copied, however large the count: paste adds
+    // nothing, and replace empties the selection, now on `b`, as without a
+    // count.
+    try setRegister(&registers, Registers.default, &.{""});
+    view.count = saturated;
+    try press(&view, "p");
+    try expectText(&buffer, "ab");
+    view.count = saturated;
+    try press(&view, "R");
+    try expectText(&buffer, "a");
+
+    // Replace bounds growth by every selection, as the edit does: `a`
+    // alone would fit, but the empty cursor at the end makes two
+    // selections, and the copies are never made.
+    try press(&view, "u");
+    try expectText(&buffer, "ab");
+    var prepared = try Selections.init(buffer.gpa, &buffer.document, .{ .anchor = 0, .head = 1 });
+    try prepared.items.append(buffer.gpa, .point(2));
+    buffer.swapSelections(view.selections, &prepared);
+    prepared.deinit(buffer.gpa);
+    try setRegister(&registers, Registers.default, &.{"x"});
+    const allocations = failing.allocations;
+    view.count = (1 << 31) - 1;
+    try std.testing.expectError(error.DocumentTooLarge, press(&view, "R"));
+    try std.testing.expectEqual(allocations, failing.allocations);
+    try expectText(&buffer, "ab");
+
+    // The bound: the two bytes there, plus the longest value twice and a
+    // line break for the one target.
+    const values: []const []const u8 = &.{ "x", "xyz" };
+    try std.testing.expect(view.repeatFits(values, 2, 1, 9));
+    try std.testing.expect(!view.repeatFits(values, 2, 1, 8));
+    try std.testing.expect(view.repeatFits(values, 1, 1, 0));
+}
+
+test "View repeats only the register values its selections use" {
+    const gpa = std.testing.allocator;
+    var failing = std.testing.FailingAllocator.init(gpa, .{});
+    var buffer = try Buffer.init(failing.allocator(), "ab\n", null);
+    defer buffer.deinit();
+    var registers: Registers = .init(gpa);
+    defer registers.deinit();
+    var state: search.Search = .{ .gpa = gpa };
+    defer state.deinit();
+    var view = try View.init(&buffer, .{ .anchor = 0, .head = 1 }, &keymap.default, &registers, &state);
+    defer view.deinit();
+
+    // One selection uses only the first of many values: the repeated text
+    // is that value's 1000 copies, not every value's. A later line break
+    // still makes the paste linewise.
+    var texts: [100][]const u8 = undefined;
+    @memset(texts[0..99], "x");
+    texts[99] = "y\n";
+    try setRegister(&registers, Registers.default, &texts);
+    // Repeating every value would allocate over 100 000 bytes.
+    failing.allocated_bytes = 0;
+    try press(&view, "1000p");
+    try std.testing.expect(failing.allocated_bytes < 100 * 1000);
+    const doc = &buffer.document;
+    try std.testing.expectEqual(3 + 1000, doc.len());
+    // Linewise: the copies start on the next line, not after `a`.
+    const head = try doc.slice(.{ .start = 0, .end = 5 }, gpa);
+    defer gpa.free(head);
+    try std.testing.expectEqualStrings("ab\nxx", head);
+
+    // Replace uses one value for its one non-empty selection.
+    try press(&view, "u");
+    try expectText(&buffer, "ab\n");
+    failing.allocated_bytes = 0;
+    try press(&view, "1000R");
+    try std.testing.expect(failing.allocated_bytes < 100 * 1000);
+    try std.testing.expectEqual(1000 + 2, doc.len());
 }
 
 test "View pastes whole lines on lines of their own" {

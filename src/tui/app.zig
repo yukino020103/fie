@@ -14,6 +14,32 @@ const Overlay = @import("renderer.zig").Overlay;
 const discard_notice = "Ignored a malformed terminal sequence.";
 const invalid_paste_notice = "Ignored pasted text that is not valid UTF-8.";
 
+fn errorMessage(err: anyerror) []const u8 {
+    return switch (err) {
+        error.UnsavedChanges => "Unsaved changes. Use :wa to save or :q! to discard all.",
+        error.UnknownCommand => "Unknown command.",
+        error.MissingFilename => "Use :e <path> to open a file.",
+        error.InvalidBufferNumber, error.MissingBufferNumber => "Expected a positive buffer number or #.",
+        error.NoSuchBuffer => "No such buffer.",
+        error.NoAlternate => "No previous buffer.",
+        error.UnexpectedArgument => "Unexpected argument.",
+        error.FileAlreadyOpen => "That file is already open. Choose a new path.",
+        error.PathAlreadyExists => "Path already exists. Choose a new path.",
+        error.BadPathName => "Invalid file name.",
+        error.FileNotFound => "File or parent directory not found.",
+        error.NoFileName => "This buffer has no file.",
+        error.FileChanged => "File changed on disk. Use :reload to load it, :w! to overwrite, or :bc! to discard.",
+        error.PathRedirected => "The path now leads to a different file. Not written.",
+        error.NotRegularFile => "Not a regular file.",
+        error.AccessDenied, error.PermissionDenied => "Permission denied.",
+        error.NoPreviousSearch => "No previous search. Use /, ? or * to search.",
+        error.EmptyPattern => "Cannot search for an empty selection.",
+        error.NoMatch => "No match in this file.",
+        error.DocumentTooLarge => "The document would be too large.",
+        else => @errorName(err),
+    };
+}
+
 const ViewId = fie.editor.ViewId;
 const BufferId = fie.editor.BufferId;
 const Viewport = fie.viewport.Viewport;
@@ -45,47 +71,26 @@ pub fn run(process: std.process.Init, editor: *fie.editor.Editor) !void {
         const screen = window.screen;
         app.area = renderer.area(screen);
         const quit = app.dispatch(event) catch |err| failed: {
-            if (app.message == null) app.message = .{ .err = switch (err) {
-                error.UnsavedChanges => "Unsaved changes. Use :wa to save or :q! to discard all.",
-                error.UnknownCommand => "Unknown command.",
-                error.MissingFilename => "Use :e <path> to open a file.",
-                error.InvalidBufferNumber, error.MissingBufferNumber => "Expected a positive buffer number or #.",
-                error.NoSuchBuffer => "No such buffer.",
-                error.NoAlternate => "No previous buffer.",
-                error.UnexpectedArgument => "Unexpected argument.",
-                error.FileAlreadyOpen => "That file is already open. Choose a new path.",
-                error.PathAlreadyExists => "Path already exists. Choose a new path.",
-                error.BadPathName => "Invalid file name.",
-                error.FileNotFound => "File or parent directory not found.",
-                error.NoFileName => "This buffer has no file.",
-                error.FileChanged => "File changed on disk. Use :reload to load it, :w! to overwrite, or :bc! to discard.",
-                error.PathRedirected => "The path now leads to a different file. Not written.",
-                error.NotRegularFile => "Not a regular file.",
-                error.AccessDenied, error.PermissionDenied => "Permission denied.",
-                error.NoPreviousSearch => "No previous search. Use /, ? or * to search.",
-                error.EmptyPattern => "Cannot search for an empty selection.",
-                error.NoMatch => "No match in this file.",
-                else => @errorName(err),
-            } };
+            app.reportError(err);
             break :failed false;
         };
         if (quit) return;
 
         const overlay = app.overlay();
         const picker_focus = app.focus == .picker or app.focus == .file_picker;
-        if (picker_focus and event != .resize) {
-            const notice = if (app.message) |message| if (message == .notice) message else null else null;
-            renderer.drawBottom(screen, notice, null);
-        } else if (screen.height >= 3 and app.bottom_only) {
-            renderer.drawBottom(screen, app.message, overlay.prompt);
-        } else {
-            _ = frame.reset(.retain_capacity);
-            const viewport = app.viewport();
-            const id = editor.focused.?;
-            app.area.fit(viewport);
-            app.reveal();
-            const name = try Renderer.bufferName(frame.allocator(), editor, id);
-            try renderer.draw(frame.allocator(), window, editor.view(id), viewport, name, app.message, overlay);
+        const picker_frame = picker_focus and event != .resize;
+        if (!picker_frame) {
+            if (screen.height >= 3 and app.bottom_only) {
+                renderer.drawBottom(screen, app.message, overlay.prompt);
+            } else {
+                _ = frame.reset(.retain_capacity);
+                const viewport = app.viewport();
+                const id = editor.focused.?;
+                app.area.fit(viewport);
+                app.reveal();
+                const name = try Renderer.bufferName(frame.allocator(), editor, id);
+                try renderer.draw(frame.allocator(), window, editor.view(id), viewport, name, app.message, overlay);
+            }
         }
         if (app.focus == .picker) {
             _ = popup.reset(.retain_capacity);
@@ -93,6 +98,11 @@ pub fn run(process: std.process.Init, editor: *fie.editor.Editor) !void {
         } else if (app.focus == .file_picker) {
             _ = popup.reset(.retain_capacity);
             try renderer.drawFilePicker(popup.allocator(), window, editor, &app.focus.file_picker, &app.prompt);
+        }
+        if (picker_frame) {
+            const notice = if (app.message) |message| if (message == .notice) message else null else null;
+            const failed = app.focus == .file_picker and app.focus.file_picker.failure != null;
+            renderer.drawPickerNotice(screen, notice, failed);
         }
         try term.present();
     }
@@ -398,6 +408,16 @@ const App = struct {
         self.feedback.clearRetainingCapacity();
         self.feedback.print(self.editor.gpa, format, args) catch return;
         self.message = .{ .err = self.feedback.items };
+    }
+
+    /// A failing event replaces a transient notice. Keep an info or error
+    /// the command already reported itself.
+    fn reportError(self: *App, err: anyerror) void {
+        if (self.message) |message| switch (message) {
+            .info, .err => return,
+            .notice => {},
+        };
+        self.message = .{ .err = errorMessage(err) };
     }
 
     fn describeBuffer(self: *App, number: BufferId) !void {
@@ -1512,6 +1532,28 @@ test "invalid pasted text leaves every prompt, picker and the document as they w
     try std.testing.expectEqual(fie.view.Mode.insert, view.mode);
     try std.testing.expectEqual(cursor, view.selectionSet().items.items[0]);
     try std.testing.expect(!view.buffer.document.dirty);
+}
+
+test "a pending notice does not mask a failing event's error" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var editor = fie.editor.Editor.init(std.testing.allocator, std.testing.io, tmp.dir, &fie.keymap.default);
+    defer editor.deinit();
+    _ = try editor.open("note");
+    var app = try App.init(&editor);
+    defer app.deinit();
+
+    app.message = .{ .notice = discard_notice };
+    app.reportError(error.NotRegularFile);
+    try std.testing.expectEqualStrings("Not a regular file.", app.message.?.err);
+
+    app.message = .{ .info = "Written" };
+    app.reportError(error.NotRegularFile);
+    try std.testing.expectEqualStrings("Written", app.message.?.info);
+
+    app.message = .{ .err = "Cannot open x: FileNotFound" };
+    app.reportError(error.NotRegularFile);
+    try std.testing.expectEqualStrings("Cannot open x: FileNotFound", app.message.?.err);
 }
 
 test "a discard notice does not mask a later picker error" {

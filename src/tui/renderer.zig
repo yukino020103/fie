@@ -430,6 +430,23 @@ pub const Renderer = struct {
             .err => |text| label(cells, text, styles.role(.error_message)),
         };
     }
+
+    /// Draw a picker's bottom row after its popup. On terminals shorter than
+    /// six rows the popup takes the full height and covers that row, so a
+    /// notice is painted back over the last list row unless the popup header
+    /// prompt shares it or the popup reports a failure, which outlasts the
+    /// notice. A popup that leaves the bottom row alone keeps it cleared
+    /// here as before.
+    pub fn drawPickerNotice(self: *const Renderer, screen: *vaxis.Screen, message: ?Message, popup_failed: bool) void {
+        if (screen.width == 0 or screen.height == 0) return;
+        const geometry = Popup.Geometry.of(screen.width, screen.height) orelse return;
+        const bottom = screen.height - 1;
+        const prompt_row = geometry.y + @as(u16, @intFromBool(geometry.framed));
+        if (bottom == prompt_row) return;
+        const covered = geometry.y + geometry.height >= screen.height;
+        if (covered and (message == null or popup_failed)) return;
+        self.drawBottom(screen, message, null);
+    }
 };
 
 /// Shared preview split proportions. The body height excludes the popup
@@ -907,6 +924,49 @@ test "file picker stays safe at zero and tiny sizes" {
             try std.testing.expectEqualStrings("o", root[2].char.grapheme);
         }
     }
+}
+
+test "picker notice stays visible on short screens without covering the prompt" {
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var editor = fie.editor.Editor.init(gpa, std.testing.io, tmp.dir, &fie.keymap.default);
+    defer editor.deinit();
+    var picker = try testFilePicker(&editor, &.{"src/main.zig"});
+    defer picker.deinit();
+    try picker.filter("");
+    const prompt: Prompt = .{ .prefix = '>' };
+    var renderer = Renderer.init(&fie.theme.night, .rgb);
+    defer renderer.deinit(gpa);
+    var frame = std.heap.ArenaAllocator.init(gpa);
+    defer frame.deinit();
+    const notice = "Ignored a malformed terminal sequence.";
+
+    var four = try vaxis.Screen.init(gpa, .{ .cols = 40, .rows = 4, .x_pixel = 0, .y_pixel = 0 });
+    defer four.deinit(gpa);
+    try renderer.drawFilePicker(frame.allocator(), testWindow(&four), &editor, &picker, &prompt);
+    renderer.drawPickerNotice(&four, .{ .notice = notice }, false);
+    try expectRowContains(screenRow(&four, 0), ">");
+    try expectRowContains(screenRow(&four, 3), notice);
+
+    // A scan failure on the popup's only body row outlasts the notice.
+    var two = try vaxis.Screen.init(gpa, .{ .cols = 40, .rows = 2, .x_pixel = 0, .y_pixel = 0 });
+    defer two.deinit(gpa);
+    picker.candidates.clearRetainingCapacity();
+    try picker.filter("");
+    picker.failure = error.AccessDenied;
+    try renderer.drawFilePicker(frame.allocator(), testWindow(&two), &editor, &picker, &prompt);
+    renderer.drawPickerNotice(&two, .{ .notice = notice }, true);
+    try std.testing.expect(screenHas(&two, "Scan failed"));
+    try std.testing.expect(!screenHas(&two, notice));
+    picker.failure = null;
+
+    var one = try vaxis.Screen.init(gpa, .{ .cols = 40, .rows = 1, .x_pixel = 0, .y_pixel = 0 });
+    defer one.deinit(gpa);
+    try renderer.drawFilePicker(frame.allocator(), testWindow(&one), &editor, &picker, &prompt);
+    renderer.drawPickerNotice(&one, .{ .notice = notice }, false);
+    try expectRowContains(screenRow(&one, 0), ">");
+    try std.testing.expect(!screenHas(&one, notice));
 }
 
 test "full-width file picker shows safe root, counts, highlights and popup help" {

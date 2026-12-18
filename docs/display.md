@@ -114,8 +114,17 @@ terminal, dispatches events and reveals the cursor before drawing.
   own complete sequence. A lone escape byte starts an unfinished sequence.
   With traditional encoding, fie waits up to 25 ms for more input before
   treating a trailing escape byte—even one pending while a malformed
-  sequence is skipped—as an Esc key press. A trailing `ESC ESC` or `ESC O`
-  waits the same way, then becomes Alt-Esc or Alt-O.
+  sequence is skipped or at the end of an unfinished OSC, DCS, SOS, PM or
+  APC string—as an Esc key press; ending a string that way discards it
+  with a status message. A trailing `ESC ESC` or `ESC O` waits the same
+  way, then becomes Alt-Esc or Alt-O. Alt followed by a multi-byte
+  character waits for the whole character instead of timing out.
+- On POSIX, a legacy X10 mouse report (`ESC [ M` and three payload bytes),
+  which a program that crashed with mouse reporting on leaves the terminal
+  sending, is consumed whole and ignored; fie never enables mouse input.
+  One with a payload byte below 0x20, or still partial after the 25 ms
+  wait, is discarded as malformed; that wait applies in Kitty mode too.
+  CAN or SUB in the payload ends the report there.
 - On POSIX, oversized or malformed sequences are discarded with a status
   message and never typed: CSI allows bytes 0x20–0x3F before its first
   final byte 0x40–0x7E, ignoring any other byte through that final; OSC
