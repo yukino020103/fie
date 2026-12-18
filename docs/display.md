@@ -17,6 +17,12 @@ Database's `EastAsianWidth.txt` and `DerivedGeneralCategory.txt`, version
   else takes 1, control characters included, as in Helix, so they stay
   visible and editable. Widths go by code point: a cluster of several, such
   as a flag or a family emoji, takes the sum of theirs.
+  Revisit cluster widths when a reproducible terminal mismatch affects
+  cursor placement or wrapping. Change movement, layout and drawing
+  together so a column has one meaning.
+- **Leading marks share the first glyph's cell** and its cursor highlight.
+  On a line with only zero-width marks, the renderer supplies a space for
+  them to attach to. It doesn't insert that space into the file.
 - **A tab runs to the next tab stop.** `column` counts the columns before a
   character on its line, where a tab runs to the next multiple of the
   buffer's tab width, 4 by default as in Helix. `offsetAtColumn` gives the

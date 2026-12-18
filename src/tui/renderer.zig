@@ -12,6 +12,7 @@ const input = @import("prompt.zig");
 const Prompt = input.Prompt;
 const Picker = @import("picker.zig").Picker;
 const FilePicker = @import("file_picker.zig").FilePicker;
+const path_label = @import("path_label.zig");
 
 pub const Message = union(enum) { info: []const u8, err: []const u8, notice: []const u8 };
 
@@ -100,8 +101,9 @@ pub const Renderer = struct {
         const number = @backingInt(editor.bufferId(id));
         const file = editor.view(id).buffer.location orelse
             return std.fmt.allocPrint(frame, "[scratch {d}]", .{number});
-        if (editor.buffers.count() == 1) return file.path;
-        return std.fmt.allocPrint(frame, "[{d}] {s}", .{ number, file.path });
+        const name = try path_label.escaped(frame, file.path);
+        if (editor.buffers.count() == 1) return name;
+        return std.fmt.allocPrint(frame, "[{d}] {s}", .{ number, name });
     }
 
     /// The gutter depends on the destination document's line count. A switch
@@ -314,7 +316,14 @@ pub const Renderer = struct {
         const edge = styles.role(.mode_normal);
         const text = styles.role(.text);
         const failed = picker.failure != null;
-        const status: []const u8 = if (failed) "error" else if (picker.scanning) "scanning" else "complete";
+        const status: []const u8 = if (failed)
+            "error"
+        else if (picker.scanning)
+            "scanning"
+        else if (picker.skipped != 0)
+            "incomplete"
+        else
+            "complete";
         const info = try std.fmt.allocPrint(frame, "{d}/{d} {s}", .{
             picker.results.items.len,
             picker.candidates.items.len,
@@ -335,7 +344,10 @@ pub const Renderer = struct {
             const row = windowRow(panel, 1);
             const prefix = " Root: ";
             label(row, prefix, styles.role(.status_line));
-            if (row.len > prefix.len) label(row[prefix.len..], picker.root, styles.role(.status_line));
+            if (row.len > prefix.len) {
+                const root_label = try path_label.escaped(frame, picker.root);
+                label(row[prefix.len..], root_label, styles.role(.status_line));
+            }
         }
         popup.drawHelp(styles);
         const height = rows.body;
@@ -350,7 +362,11 @@ pub const Renderer = struct {
             } else if (picker.scanning) {
                 label(windowRow(list, 0), "Scanning files...", styles.role(.status_line));
             } else if (picker.candidates.items.len == 0) {
-                label(windowRow(list, 0), "No visible files", styles.role(.status_line));
+                const message: []const u8 = if (picker.skipped != 0)
+                    "Some directories skipped"
+                else
+                    "No visible files";
+                label(windowRow(list, 0), message, styles.role(.status_line));
             } else {
                 label(windowRow(list, 0), "No matching files", styles.role(.status_line));
             }
@@ -378,7 +394,8 @@ pub const Renderer = struct {
         const result = picker.previewResult() orelse return;
         switch (result) {
             .pending => label(windowRow(preview, 0), "Loading preview...", styles.role(.status_line)),
-            .binary => label(windowRow(preview, 0), "Binary file", styles.role(.status_line)),
+            .binary => label(windowRow(preview, 0), "Binary data: NUL in first 64 KiB", styles.role(.status_line)),
+            .invalid_utf8 => label(windowRow(preview, 0), "Invalid UTF-8 in first 64 KiB", styles.role(.status_line)),
             .unavailable => |err| {
                 const message = try std.fmt.allocPrint(frame, "Preview failed: {s}", .{@errorName(err)});
                 label(windowRow(preview, 0), message, styles.role(.error_message));
@@ -388,12 +405,22 @@ pub const Renderer = struct {
                 try self.drawViewPreview(frame, preview, editor.view(id));
             },
             .document => |doc| {
-                const body_height = height - @as(u16, @intFromBool(doc.truncated));
+                const syntax_error = doc.syntax_error;
+                const footers = @as(u16, @intFromBool(doc.truncated)) + @as(u16, @intFromBool(syntax_error != null));
+                const body_height = height - footers;
                 const body = preview.child(.{ .height = body_height });
                 var display = Display.fromDocument(doc.doc);
                 if (doc.syntax) |tree| display.syntax = .{ .tree = tree, .gpa = picker.gpa };
                 try self.drawDocument(frame, body, display, 0);
-                if (doc.truncated) label(windowRow(preview, body_height), " Truncated at 64 KiB", styles.role(.status_line));
+                var footer = body_height;
+                if (doc.truncated) {
+                    label(windowRow(preview, footer), " Truncated at 64 KiB", styles.role(.status_line));
+                    footer += 1;
+                }
+                if (syntax_error) |err| {
+                    const message = try std.fmt.allocPrint(frame, " Syntax failed: {s}", .{@errorName(err)});
+                    label(windowRow(preview, footer), message, styles.role(.error_message));
+                }
             },
         }
     }
@@ -677,26 +704,46 @@ fn drawRow(frame: Allocator, cells: []Cell, scan: *SelectionScan, syntax: *Synta
     if (focus) @memset(cells, .{ .style = theme.overlay(styles.role(.text), decoration) });
     var chars = fie.layout.displayChars(scan.doc, row, options);
     var current = chars.next();
+    // With no preceding glyph, leading marks share the first cell. Keep
+    // their strongest decoration even when that cell also covers the LF.
+    var leading: Highlight = .plain;
+    while (current) |mark| {
+        if (mark.width != 0) break;
+        const h = scan.at(mark.offset);
+        if (@backingInt(h) > @backingInt(leading)) leading = h;
+        current = chars.next();
+    }
+    if (current == null and row.range.start != row.range.end) {
+        const bytes = try frame.alloc(u8, 1 + row.range.end - row.range.start);
+        bytes[0] = ' ';
+        scan.doc.rope.copyRange(row.range.start, bytes[1..]);
+        cells[row.indent].char = .{ .grapheme = bytes, .width = 1 };
+        cells[row.indent].style = leading.style(cells[row.indent].style, styles);
+    }
+    var first = row.range.start;
     while (current) |ch| {
         var highlight = scan.at(ch.offset);
+        if (@backingInt(leading) > @backingInt(highlight)) highlight = leading;
+        leading = .plain;
         current = chars.next();
-        var bytes = if (ch.codepoint == '\t' or ch.width == 0) " " else try glyph(frame, ch);
-        // A mark has no cell of its own. Paint its selection or cursor on
-        // the base glyph and join the bytes once, even across rope leaves.
-        if (current != null and current.?.width == 0) {
-            const start = current.?.offset;
-            while (current) |mark| {
-                if (mark.width != 0) break;
-                const h = scan.at(mark.offset);
-                if (@backingInt(h) > @backingInt(highlight)) highlight = h;
-                current = chars.next();
-            }
-            const end = if (current) |next| next.offset else row.range.end;
-            const joined = try frame.alloc(u8, bytes.len + end - start);
+        var bytes = if (ch.codepoint == '\t') " " else try glyph(frame, ch);
+        const trailing = if (current) |next| next.offset else row.range.end;
+        while (current) |mark| {
+            if (mark.width != 0) break;
+            const h = scan.at(mark.offset);
+            if (@backingInt(h) > @backingInt(highlight)) highlight = h;
+            current = chars.next();
+        }
+        const end = if (current) |next| next.offset else row.range.end;
+        if (first != ch.offset or trailing != end) {
+            const middle = bytes.len + ch.offset - first;
+            const joined = try frame.alloc(u8, middle + end - trailing);
             @memcpy(joined[0..bytes.len], bytes);
-            scan.doc.rope.copyRange(start, joined[bytes.len..]);
+            if (first != ch.offset) scan.doc.rope.copyRange(first, joined[bytes.len..middle]);
+            if (trailing != end) scan.doc.rope.copyRange(trailing, joined[middle..]);
             bytes = joined;
         }
+        first = end;
         const token = syntax.at(ch.offset);
         const style = highlight.style(if (focus) theme.overlay(token, decoration) else token, styles);
         if (ch.codepoint == '\t') {
@@ -706,7 +753,10 @@ fn drawRow(frame: Allocator, cells: []Cell, scan: *SelectionScan, syntax: *Synta
             cells[ch.column] = .{ .char = .{ .grapheme = bytes, .width = @intCast(@max(1, ch.width)) }, .style = style };
         }
     }
-    if (row.last) cells[row.width].style = scan.at(row.range.end).style(cells[row.width].style, styles);
+    if (row.last) {
+        const h = scan.at(row.range.end);
+        if (@backingInt(h) >= @backingInt(leading)) cells[row.width].style = h.style(cells[row.width].style, styles);
+    }
 }
 
 fn control(cp: u21) bool {
@@ -891,7 +941,8 @@ fn testFilePicker(editor: *const fie.editor.Editor, paths: []const []const u8) !
     var picker = try FilePicker.init(editor.gpa, editor.io, editor.dir);
     errdefer picker.deinit();
     for (paths) |path| {
-        try picker.candidates.append(picker.gpa, .{ .path = path, .label = path, .score = 0 });
+        const escaped = try path_label.escaped(picker.arena.allocator(), path);
+        try picker.candidates.append(picker.gpa, .{ .path = path, .label = escaped, .score = 0 });
     }
     return picker;
 }
@@ -977,7 +1028,7 @@ test "full-width file picker shows safe root, counts, highlights and popup help"
     defer editor.deinit();
     var picker = try testFilePicker(&editor, &.{ "src/rendering/file_picker.zig", "src/main.zig" });
     defer picker.deinit();
-    const bad_root = try gpa.dupe(u8, "/tmp/\xff\x1b[31m\nroot");
+    const bad_root = try gpa.dupe(u8, "/tmp/\\x0a\xff\x1b[31m\nroot");
     gpa.free(picker.root);
     picker.root = bad_root;
     try picker.filter("picker");
@@ -996,7 +1047,7 @@ test "full-width file picker shows safe root, counts, highlights and popup help"
     try expectRowContains(header, ">picker");
     try expectRowContains(header, "1/2 complete");
     const root = screenRow(&screen, 2);
-    try expectRowContains(root, "Root: /tmp/??[31m?root");
+    try expectRowContains(root, "Root: /tmp/\\\\x0a\\xff\\x1b[31m\\x0aroot");
     for (root) |cell| {
         if (cell.char.grapheme.len == 0) continue;
         try std.testing.expect(std.unicode.utf8ValidateSlice(cell.char.grapheme));
@@ -1046,6 +1097,13 @@ test "file picker header and empty states track progress, filtering and failure"
     try expectRowContains(screenRow(&screen, 2), "0/0 complete");
     try expectRowContains(screenRow(&screen, 4), "No visible files");
 
+    picker.skipped = 1;
+    try renderer.drawFilePicker(frame.allocator(), testWindow(&screen), &editor, &picker, &prompt);
+    try expectRowContains(screenRow(&screen, 2), "0/0 incomplete");
+    try expectRowContains(screenRow(&screen, 4), "Some directories skipped");
+    try std.testing.expectEqual(renderer.styles.role(.status_line), screenRow(&screen, 4)[6].style);
+    picker.skipped = 0;
+
     try picker.candidates.append(gpa, .{ .path = "src/main.zig", .label = "src/main.zig", .score = 0 });
     try picker.candidates.append(gpa, .{ .path = "src/view.zig", .label = "src/view.zig", .score = 0 });
     try picker.filter("");
@@ -1053,6 +1111,12 @@ test "file picker header and empty states track progress, filtering and failure"
     try expectRowContains(screenRow(&screen, 2), "2/2 complete");
     try expectRowContains(screenRow(&screen, 4), "src/main.zig");
     try expectRowContains(screenRow(&screen, 5), "src/view.zig");
+
+    picker.skipped = 1;
+    try renderer.drawFilePicker(frame.allocator(), testWindow(&screen), &editor, &picker, &prompt);
+    try expectRowContains(screenRow(&screen, 2), "2/2 incomplete");
+    try expectRowContains(screenRow(&screen, 4), "src/main.zig");
+    picker.skipped = 0;
 
     try picker.filter("zzz");
     prompt.reset('>');
@@ -1251,6 +1315,7 @@ test "file preview shows loading, binary, failure and clears stale cells when em
     defer tmp.cleanup();
     try tmp.dir.writeFile(io, .{ .sub_path = "text.txt", .data = "hello preview" });
     try tmp.dir.writeFile(io, .{ .sub_path = "bin.dat", .data = "a\x00b" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "bad.dat", .data = "\xff" });
     var editor = fie.editor.Editor.init(gpa, io, tmp.dir, &fie.keymap.default);
     defer editor.deinit();
     var picker = try testFilePicker(&editor, &.{"text.txt"});
@@ -1283,12 +1348,19 @@ test "file preview shows loading, binary, failure and clears stale cells when em
     const binary = try settlePreview(&progress, &picker, &editor);
     try std.testing.expect(binary == .binary);
     try renderer.drawFilePicker(frame.allocator(), testWindow(&screen), &editor, &picker, &prompt);
-    try expectRowContains(screenRow(&screen, 4), "Binary file");
+    try expectRowContains(screenRow(&screen, 4), "Binary data: NUL in first 64 KiB");
     try std.testing.expect(!screenHas(&screen, "hello preview"));
     for (5..19) |row| {
         const cells = screenRow(&screen, row);
         for (35..74) |col| try std.testing.expectEqualStrings(" ", cells[col].char.grapheme);
     }
+
+    try selectOnly(&picker, "bad.dat");
+    const invalid = try settlePreview(&progress, &picker, &editor);
+    try std.testing.expect(invalid == .invalid_utf8);
+    try renderer.drawFilePicker(frame.allocator(), testWindow(&screen), &editor, &picker, &prompt);
+    try expectRowContains(screenRow(&screen, 4), "Invalid UTF-8 in first 64 KiB");
+    try std.testing.expect(!screenHas(&screen, "Binary data"));
 
     try selectOnly(&picker, "missing.txt");
     const missing = try settlePreview(&progress, &picker, &editor);
@@ -1303,6 +1375,65 @@ test "file preview shows loading, binary, failure and clears stale cells when em
     try renderer.drawFilePicker(frame.allocator(), testWindow(&screen), &editor, &picker, &prompt);
     try expectRowContains(screenRow(&screen, 4), "No matching files");
     try std.testing.expect(!screenHas(&screen, "Preview failed"));
+    try std.testing.expect(!screenHas(&screen, "Invalid UTF-8"));
+}
+
+test "file preview reports failed syntax parsing beside truncation" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const big: [64 * 1024 + 10]u8 = @splat('x');
+    try tmp.dir.writeFile(io, .{ .sub_path = "big.zig", .data = &big });
+    try tmp.dir.createDir(io, ".git", .default_dir);
+    var editor = fie.editor.Editor.init(gpa, io, tmp.dir, &fie.keymap.default);
+    defer editor.deinit();
+    var progress: PreviewNotify = .{};
+    var failing = std.testing.FailingAllocator.init(gpa, .{ .fail_index = 0 });
+    var picker = try FilePicker.init(gpa, io, tmp.dir);
+    defer picker.deinit();
+    try picker.candidates.append(picker.gpa, .{ .path = "big.zig", .label = "big.zig", .score = 0 });
+    // Fail only grammar compilation. Configure it before submitting work
+    // rather than racing the 150 ms timer with a shared allocator.
+    picker.preview = @as(fie.preview.Preview, undefined);
+    picker.preview.?.start(gpa, io, tmp.dir, progress.notify()) catch |err| {
+        picker.preview = null;
+        return err;
+    };
+    picker.preview.?.highlighter.languages.gpa = failing.allocator();
+    try picker.filter("");
+    const loaded = try settlePreview(&progress, &picker, &editor);
+    try std.testing.expect(loaded == .document);
+    try std.testing.expect(loaded.document.truncated);
+
+    while (picker.previewResult().?.document.syntax_error == null) {
+        try progress.wait();
+        picker.syncPreview(&editor, true);
+    }
+    const failed = picker.previewResult().?;
+    try std.testing.expect(failed == .document);
+    try std.testing.expect(failed.document.syntax == null);
+    try std.testing.expectEqual(error.OutOfMemory, failed.document.syntax_error.?);
+
+    const prompt: Prompt = .{ .prefix = '>' };
+    var renderer = Renderer.init(&fie.theme.night, .rgb);
+    defer renderer.deinit(gpa);
+    var frame = std.heap.ArenaAllocator.init(gpa);
+    defer frame.deinit();
+    var screen = try vaxis.Screen.init(gpa, .{ .cols = 80, .rows = 24, .x_pixel = 0, .y_pixel = 0 });
+    defer screen.deinit(gpa);
+    try renderer.drawFilePicker(frame.allocator(), testWindow(&screen), &editor, &picker, &prompt);
+    try expectRowContains(screenRow(&screen, 17), "Truncated at 64 KiB");
+    try expectRowContains(screenRow(&screen, 18), "Syntax failed: OutOfMemory");
+    try std.testing.expectEqual(renderer.styles.role(.status_line), screenRow(&screen, 17)[36].style);
+    try std.testing.expectEqual(renderer.styles.role(.error_message), screenRow(&screen, 18)[36].style);
+    try expectRowContains(screenRow(&screen, 19), "Enter open");
+
+    var tiny = try vaxis.Screen.init(gpa, .{ .cols = 64, .rows = 5, .x_pixel = 0, .y_pixel = 0 });
+    defer tiny.deinit(gpa);
+    try renderer.drawFilePicker(frame.allocator(), testWindow(&tiny), &editor, &picker, &prompt);
+    try expectRowContains(screenRow(&tiny, 3), "Truncated at 64 KiB");
+    try expectRowContains(screenRow(&tiny, 4), "Syntax failed: OutOfMemory");
 }
 
 test "file preview shows open buffer edits and preserves view state" {
@@ -1509,6 +1640,67 @@ test "narrow buffer picker hides the preview, clips wide names and clears stale 
             try std.testing.expectEqualStrings(" ", row[19].char.grapheme);
         }
     }
+}
+
+test "buffer name and status escape unusual paths" {
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var editor = fie.editor.Editor.init(gpa, std.testing.io, tmp.dir, &fie.keymap.default);
+    defer editor.deinit();
+    const raw = "dir/a\\b\xff\nλ.zig";
+    const id = try editor.open(raw);
+    const view = editor.view(id);
+    var renderer = Renderer.init(&fie.theme.night, .rgb);
+    defer renderer.deinit(gpa);
+    var frame = std.heap.ArenaAllocator.init(gpa);
+    defer frame.deinit();
+    const name = try Renderer.bufferName(frame.allocator(), &editor, id);
+    try std.testing.expectEqualStrings("dir/a\\\\b\\xff\\x0aλ.zig", name);
+    try std.testing.expectEqualStrings(raw, view.buffer.location.?.path);
+
+    var vp = try Viewport.init(view.buffer, 0, 0);
+    defer vp.deinit();
+    var screen = try vaxis.Screen.init(gpa, .{ .cols = 60, .rows = 4, .x_pixel = 0, .y_pixel = 0 });
+    defer screen.deinit(gpa);
+    renderer.area(&screen).fit(&vp);
+    try renderer.draw(frame.allocator(), testWindow(&screen), view, &vp, name, null, .{});
+    try expectRowContains(screenRow(&screen, vp.height), "dir/a\\\\b\\xff\\x0a");
+}
+
+test "both pickers show escaped unusual names" {
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var editor = fie.editor.Editor.init(gpa, std.testing.io, tmp.dir, &fie.keymap.default);
+    defer editor.deinit();
+    _ = try editor.open("a\\b");
+    _ = try editor.open("a\nb");
+    _ = try editor.open("a\xffb");
+    const prompt: Prompt = .{ .prefix = '>' };
+    var renderer = Renderer.init(&fie.theme.night, .mono);
+    defer renderer.deinit(gpa);
+    var frame = std.heap.ArenaAllocator.init(gpa);
+    defer frame.deinit();
+
+    var buffer_picker = try Picker.init(&editor);
+    defer buffer_picker.deinit();
+    var buffer_screen = try vaxis.Screen.init(gpa, .{ .cols = 80, .rows = 24, .x_pixel = 0, .y_pixel = 0 });
+    defer buffer_screen.deinit(gpa);
+    try renderer.drawPicker(frame.allocator(), testWindow(&buffer_screen), &editor, &buffer_picker, &prompt);
+    try std.testing.expect(screenHas(&buffer_screen, "a\\\\b"));
+    try std.testing.expect(screenHas(&buffer_screen, "a\\x0ab"));
+    try std.testing.expect(screenHas(&buffer_screen, "a\\xffb"));
+
+    var file_picker = try testFilePicker(&editor, &.{ "a\\b", "a\nb", "a\xffb" });
+    defer file_picker.deinit();
+    try file_picker.filter("");
+    var file_screen = try vaxis.Screen.init(gpa, .{ .cols = 80, .rows = 24, .x_pixel = 0, .y_pixel = 0 });
+    defer file_screen.deinit(gpa);
+    try renderer.drawFilePicker(frame.allocator(), testWindow(&file_screen), &editor, &file_picker, &prompt);
+    try std.testing.expect(screenHas(&file_screen, "a\\\\b"));
+    try std.testing.expect(screenHas(&file_screen, "a\\x0ab"));
+    try std.testing.expect(screenHas(&file_screen, "a\\xffb"));
 }
 
 test "a nested document region matches full-screen text at the same width without touching its surroundings" {
@@ -1878,6 +2070,99 @@ test "wide and tab cursors, marks, selection styling and control bytes" {
     try std.testing.expect(cells[4].style.bg != .default);
     try std.testing.expectEqual(renderer.styles.role(.cursor).bg, cells[6].style.bg);
     try std.testing.expect(cells[6].style.ul_style == .off);
+}
+
+test "leading combining marks join the following character and show the cursor" {
+    const gpa = std.testing.allocator;
+    // Two leading marks before 'a' and a wide character; 'b' wraps.
+    var buf = try fie.buffer.Buffer.init(gpa, "\u{0301}\u{0302}a日b\nx", null);
+    defer buf.deinit();
+    var regs = fie.register.Registers.init(gpa);
+    defer regs.deinit();
+    var state: fie.search.Search = .{ .gpa = gpa };
+    defer state.deinit();
+    var view = try View.init(&buf, .point(0), &fie.keymap.default, &regs, &state);
+    defer view.deinit();
+    var vp = try Viewport.init(&buf, 0, 0);
+    defer vp.deinit();
+    var screen = try vaxis.Screen.init(gpa, .{ .cols = 3, .rows = 5, .x_pixel = 0, .y_pixel = 0 });
+    defer screen.deinit(gpa);
+    var frame = std.heap.ArenaAllocator.init(gpa);
+    defer frame.deinit();
+    var renderer = Renderer.init(&fie.theme.night, .rgb);
+    defer renderer.deinit(gpa);
+    renderer.numbers = .none;
+    renderer.area(&screen).fit(&vp);
+    try renderer.draw(frame.allocator(), testWindow(&screen), &view, &vp, "a", null, .{});
+
+    const first = screenRow(&screen, 0);
+    try std.testing.expectEqualStrings("a\u{0301}\u{0302}", first[0].char.grapheme);
+    try std.testing.expectEqual(1, first[0].char.width);
+    try std.testing.expectEqual(renderer.styles.role(.cursor).bg, first[0].style.bg);
+    try std.testing.expectEqualStrings("日", first[1].char.grapheme);
+    try std.testing.expectEqual(2, first[1].char.width);
+    try std.testing.expectEqualStrings("b", screenRow(&screen, 1)[1].char.grapheme);
+    try std.testing.expectEqualStrings("x", screenRow(&screen, 2)[0].char.grapheme);
+
+    // The second leading mark shares the base cell and keeps the cursor.
+    try view.handle(.char('l'), .{});
+    try renderer.draw(frame.allocator(), testWindow(&screen), &view, &vp, "a", null, .{});
+    try std.testing.expectEqualStrings("a\u{0301}\u{0302}", first[0].char.grapheme);
+    try std.testing.expectEqual(renderer.styles.role(.cursor).bg, first[0].style.bg);
+}
+
+test "combining-only line renders its marks and keeps the cursor visible" {
+    const gpa = std.testing.allocator;
+    var buf = try fie.buffer.Buffer.init(gpa, "\u{0301}\u{0302}\nnext", null);
+    defer buf.deinit();
+    var regs = fie.register.Registers.init(gpa);
+    defer regs.deinit();
+    var state: fie.search.Search = .{ .gpa = gpa };
+    defer state.deinit();
+    var view = try View.init(&buf, .point(0), &fie.keymap.default, &regs, &state);
+    defer view.deinit();
+    var vp = try Viewport.init(&buf, 0, 0);
+    defer vp.deinit();
+    var screen = try vaxis.Screen.init(gpa, .{ .cols = 4, .rows = 4, .x_pixel = 0, .y_pixel = 0 });
+    defer screen.deinit(gpa);
+    var frame = std.heap.ArenaAllocator.init(gpa);
+    defer frame.deinit();
+    var renderer = Renderer.init(&fie.theme.night, .rgb);
+    defer renderer.deinit(gpa);
+    renderer.numbers = .none;
+    renderer.area(&screen).fit(&vp);
+    try renderer.draw(frame.allocator(), testWindow(&screen), &view, &vp, "a", null, .{});
+
+    const first = screenRow(&screen, 0);
+    try std.testing.expectEqualStrings(" \u{0301}\u{0302}", first[0].char.grapheme);
+    try std.testing.expectEqual(1, first[0].char.width);
+    try std.testing.expectEqual(renderer.styles.role(.cursor).bg, first[0].style.bg);
+    for ([_]u8{ 'n', 'e', 'x', 't' }, 0..) |expected, column| {
+        const cell = screenRow(&screen, 1)[column];
+        try std.testing.expectEqual(@as(usize, 1), cell.char.grapheme.len);
+        try std.testing.expectEqual(expected, cell.char.grapheme[0]);
+        try std.testing.expect(!std.meta.eql(cell.style.bg, renderer.styles.role(.cursor).bg));
+    }
+
+    // A later mark and the line break share the row's only cell.
+    try view.handle(.char('l'), .{});
+    try renderer.draw(frame.allocator(), testWindow(&screen), &view, &vp, "a", null, .{});
+    try std.testing.expectEqualStrings(" \u{0301}\u{0302}", first[0].char.grapheme);
+    try std.testing.expectEqual(renderer.styles.role(.cursor).bg, first[0].style.bg);
+    try view.handle(.char('l'), .{});
+    try renderer.draw(frame.allocator(), testWindow(&screen), &view, &vp, "a", null, .{});
+    try std.testing.expectEqual(renderer.styles.role(.cursor).bg, first[0].style.bg);
+
+    // Even at the narrowest text width the zero-width row has a cell.
+    try view.handle(.char('h'), .{});
+    try view.handle(.char('h'), .{});
+    var narrow = try vaxis.Screen.init(gpa, .{ .cols = 1, .rows = 4, .x_pixel = 0, .y_pixel = 0 });
+    defer narrow.deinit(gpa);
+    renderer.area(&narrow).fit(&vp);
+    try renderer.draw(frame.allocator(), testWindow(&narrow), &view, &vp, "a", null, .{});
+    try std.testing.expectEqualStrings(" \u{0301}\u{0302}", screenRow(&narrow, 0)[0].char.grapheme);
+    try std.testing.expectEqual(renderer.styles.role(.cursor).bg, screenRow(&narrow, 0)[0].style.bg);
+    try std.testing.expectEqualStrings("n", screenRow(&narrow, 1)[0].char.grapheme);
 }
 
 test "small screens prioritize a text row and the active prompt over status" {

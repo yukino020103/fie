@@ -70,8 +70,10 @@ or ranks on prompt changes and new batches.
   [file handling rule](buffers.md#file-handling). Text appears first; after
   a selection has stayed put for 150 ms, syntax parsing runs in the
   background for [known languages](syntax.md#languages). Highlighting of a
-  truncated file can be approximate. Binary, unreadable and truncated files
-  are marked in the preview.
+  truncated file can be approximate. The NUL and UTF-8 checks cover
+  only the preview prefix, not the whole file. A failed syntax pass
+  leaves the text readable and displays the error beside any truncation
+  notice. Reselect the file to retry.
 - The picker keeps up to 16 recent documents. Reselecting a file checks
   its modification time and size. External changes that preserve both can
   go unnoticed. Resizing rewraps the preview without reloading it. Narrow
@@ -79,14 +81,18 @@ or ranks on prompt changes and new batches.
 
 ## Tasks
 
-[`task.Task`](../src/task.zig) is a small Zig concurrency wrapper around a
-`std.Io` task. Its handle starts void-returning work with `start`,
-reports completion without blocking through `isDone`, waits with `join`,
-and requests cancellation before waiting with `cancelAndJoin`.
-Cancellation is cooperative: `cancelAndJoin` requests cancellation and
-waits, but does not itself wake a task blocked in code that never
-observes cancellation. For that reason discovery keeps its own stop
-flag and queue close before calling `join`, rather than relying on
-`cancelAndJoin` to unblock its worker. The concurrency and task
-execution details live in this module to keep compiler-upgrade
-migration contained.
+- **One owner per [`Task`](../src/task.zig).** Keep it and its worker
+  state at stable addresses from `start` through `join` or `cancelAndJoin`,
+  even when `isDone` already reports completion. A failed start leaves
+  the handle reusable. Workers return `void`: producers must publish
+  errors alongside results rather than lose them on join.
+- **Cancellation is cooperative.** Discovery sets a stop flag and closes
+  the queue before joining; walking doesn't observe cancellation. Preview
+  wakes its conditions before stopping the reader and joining the parser.
+  A parse in progress can delay shutdown.
+- **Wakes are hints, not results.** [`Terminal`](../src/tui/terminal.zig)
+  coalesces background wakes under the Vaxis queue lock without waiting
+  for capacity. Poll every relevant producer when handling a wake. A
+  reader failure closes the queue and surfaces after pending events.
+  When changing Vaxis, check the queue lock, timed condition wait, drain
+  and reader shutdown together against the full-queue and wake-race tests.

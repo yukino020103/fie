@@ -1,8 +1,37 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const walker = @import("zlob").walk;
 const Task = @import("task.zig").Task;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
+
+/// zlob's error callback has no context and can run on any worker.
+/// Give overlapping walks separate counters, even under the same root.
+/// The walker joins its workers before the owner releases the counter.
+const Counter = struct {
+    busy: std.atomic.Value(bool) = .init(false),
+    skipped: std.atomic.Value(usize) = .init(0),
+
+    var slots: [8]Counter = @splat(.{});
+
+    fn acquire(options: *walker.Options) ?*Counter {
+        inline for (0..slots.len) |i| {
+            const slot = &slots[i];
+            if (!slot.busy.swap(true, .acquire)) {
+                options.err_callback = struct {
+                    fn report(_: [*:0]const u8, _: c_int) callconv(.c) c_int {
+                        _ = slots[i].skipped.fetchAdd(1, .monotonic);
+                        return 0;
+                    }
+                }.report;
+                return slot;
+            }
+        }
+        // Never report an incomplete walk as complete.
+        options.abort_on_error = true;
+        return null;
+    }
+};
 
 /// Return an owned absolute path to the closest enclosing Git or Jujutsu
 /// workspace. A Git worktree can have a .git file instead of a directory.
@@ -74,6 +103,7 @@ pub const Walk = struct {
     queue: Io.Queue(*Batch),
     buffer: [16]*Batch = undefined,
     failure: ?Error = null,
+    skipped: std.atomic.Value(usize) = .init(0),
 
     const Error = walker.WalkError || Io.Dir.OpenError;
     const Worker = struct {
@@ -135,6 +165,13 @@ pub const Walk = struct {
         return if (n == 0) .pending else .{ .batch = out[0] };
     }
 
+    /// Directories zlob could not open or scan, not entries excluded by
+    /// ignore rules or hidden-file filtering. Stable after take() reports
+    /// done or an error.
+    pub fn skippedDirectories(self: *const Walk) usize {
+        return self.skipped.load(.acquire);
+    }
+
     /// Stop the walk and wait for all callbacks. Closing the queue first
     /// releases producers even when the consumer stopped taking batches.
     pub fn cancel(self: *Walk) void {
@@ -178,6 +215,11 @@ pub const Walk = struct {
         @memset(workers, .{});
         defer for (workers) |worker| {
             if (worker.batch) |batch| batch.deinit();
+        };
+        const counter = Counter.acquire(&options);
+        defer if (counter) |slot| {
+            self.skipped.store(slot.skipped.swap(0, .monotonic), .release);
+            slot.busy.store(false, .release);
         };
         var sink: Sink = .{ .walk = self, .workers = workers, .dir = dir };
         try walker.visit(self.gpa, self.root, options, .{ .context = &sink, .visit = Sink.visit });
@@ -362,6 +404,40 @@ test "completion wakes the consumer even for empty and failed walks" {
     defer walk.deinit();
     try progress.wait();
     try testing.expectError(error.FileNotFound, walk.take());
+}
+
+test "unreadable directories are counted as skipped without stopping discovery" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    if (std.os.linux.geteuid() == 0) return error.SkipZigTest;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "blocked");
+    try tmp.dir.writeFile(io, .{ .sub_path = "visible.txt", .data = "" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "blocked/secret.txt", .data = "" });
+    try tmp.dir.setFilePermissions(io, "blocked", .fromMode(0o000), .{});
+    defer tmp.dir.setFilePermissions(io, "blocked", .default_dir, .{}) catch {};
+
+    const root = try tmp.dir.realPathFileAlloc(io, ".", testing.allocator);
+    defer testing.allocator.free(root);
+    var progress: Progress = .{};
+    var walk: Walk = undefined;
+    try walk.start(testing.allocator, io, root, progress.notify());
+    defer walk.deinit();
+    var found_visible = false;
+    while (true) switch (try walk.take()) {
+        .pending => try progress.wait(),
+        .done => break,
+        .batch => |batch| {
+            defer batch.deinit();
+            for (batch.paths()) |name| {
+                if (std.mem.eql(u8, name, "visible.txt")) found_visible = true;
+                if (std.mem.eql(u8, name, "blocked/secret.txt")) return error.UnexpectedPath;
+            }
+        },
+    };
+    try testing.expect(found_visible);
+    try testing.expectEqual(@as(usize, 1), walk.skippedDirectories());
 }
 
 test "cancel releases a full queue and preserves batches already taken" {

@@ -10,6 +10,7 @@ const Picker = @import("picker.zig").Picker;
 const FilePicker = @import("file_picker.zig").FilePicker;
 const Session = @import("search.zig").Session;
 const Overlay = @import("renderer.zig").Overlay;
+const path_label = @import("path_label.zig");
 
 const discard_notice = "Ignored a malformed terminal sequence.";
 const invalid_paste_notice = "Ignored pasted text that is not valid UTF-8.";
@@ -410,6 +411,22 @@ const App = struct {
         self.message = .{ .err = self.feedback.items };
     }
 
+    fn reportWithPath(
+        self: *App,
+        path: []const u8,
+        comptime prefix: []const u8,
+        prefix_args: anytype,
+        comptime suffix: []const u8,
+        suffix_args: anytype,
+    ) void {
+        const gpa = self.editor.gpa;
+        self.feedback.clearRetainingCapacity();
+        self.feedback.print(gpa, prefix, prefix_args) catch return;
+        path_label.append(&self.feedback, gpa, path) catch return;
+        self.feedback.print(gpa, suffix, suffix_args) catch return;
+        self.message = .{ .err = self.feedback.items };
+    }
+
     /// A failing event replaces a transient notice. Keep an info or error
     /// the command already reported itself.
     fn reportError(self: *App, err: anyerror) void {
@@ -423,7 +440,8 @@ const App = struct {
     fn describeBuffer(self: *App, number: BufferId) !void {
         const buffer = self.editor.buffers.get(number).?;
         if (buffer.location) |file| {
-            try self.feedback.print(self.editor.gpa, "[{d}] {s}", .{ @backingInt(number), file.path });
+            try self.feedback.print(self.editor.gpa, "[{d}] ", .{@backingInt(number)});
+            try path_label.append(&self.feedback, self.editor.gpa, file.path);
         } else {
             try self.feedback.print(self.editor.gpa, "[scratch {d}]", .{@backingInt(number)});
         }
@@ -464,7 +482,7 @@ const App = struct {
         switch (try fie.command.parse(cmd)) {
             .empty => {},
             .open => |path| self.open(path) catch |err| {
-                self.report("Cannot open {s}: {s}", .{ path, @errorName(err) });
+                self.reportWithPath(path, "Cannot open ", .{}, ": {s}", .{@errorName(err)});
                 return err;
             },
             .new => try self.open(null),
@@ -511,18 +529,24 @@ const App = struct {
                     const file = editor.buffers.get(failed).?.location.?;
                     if (err == error.FileChanged) {
                         const number = @backingInt(failed);
-                        self.report("[{d}] {s} changed on disk. Use :b {d} then :reload or :w!, or :bc! {d} to discard.", .{ number, file.path, number, number });
+                        self.reportWithPath(
+                            file.path,
+                            "[{d}] ",
+                            .{number},
+                            " changed on disk. Use :b {d} then :reload or :w!, or :bc! {d} to discard.",
+                            .{ number, number },
+                        );
                         return err;
                     }
                     if (err == error.PathRedirected) {
-                        self.report("[{d}] {s} now leads to a different file. Not written.", .{ @backingInt(failed), file.path });
+                        self.reportWithPath(file.path, "[{d}] ", .{@backingInt(failed)}, " now leads to a different file. Not written.", .{});
                         return err;
                     }
                     if (err == error.NotRegularFile) {
-                        self.report("[{d}] {s} is not a regular file. Not written.", .{ @backingInt(failed), file.path });
+                        self.reportWithPath(file.path, "[{d}] ", .{@backingInt(failed)}, " is not a regular file. Not written.", .{});
                         return err;
                     }
-                    self.report("Write failed [{d}] {s}: {s}", .{ @backingInt(failed), file.path, @errorName(err) });
+                    self.reportWithPath(file.path, "Write failed [{d}] ", .{@backingInt(failed)}, ": {s}", .{@errorName(err)});
                     return err;
                 };
                 if (write.quit) return true;
@@ -1131,6 +1155,32 @@ test "save all asks for a scratch name before writing anything and safe quit che
     defer gpa.free(contents);
     try std.testing.expectEqualStrings("draft\n", contents);
     try std.testing.expect(try app.execute("wqa"));
+}
+
+test "messages and save-all failures escape unusual file paths" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const raw = "odd\\x0a\n\xff.txt";
+    try tmp.dir.writeFile(io, .{ .sub_path = raw, .data = "disk\n" });
+    var editor = fie.editor.Editor.init(gpa, io, tmp.dir, &fie.keymap.default);
+    defer editor.deinit();
+    const id = try editor.open(raw);
+    var app = try App.init(&editor);
+    defer app.deinit();
+
+    try editor.view(id).pasteText("local\n");
+    try std.testing.expectError(error.UnsavedChanges, app.execute("q"));
+    try std.testing.expectEqualStrings("Unsaved changes: [1] odd\\\\x0a\\x0a\\xff.txt", app.message.?.err);
+
+    try tmp.dir.writeFile(io, .{ .sub_path = raw, .data = "changed\n" });
+    try std.testing.expectError(error.FileChanged, app.execute("wa"));
+    try std.testing.expectEqualStrings(
+        "[1] odd\\\\x0a\\x0a\\xff.txt changed on disk. Use :b 1 then :reload or :w!, or :bc! 1 to discard.",
+        app.message.?.err,
+    );
+    try std.testing.expectEqualStrings(raw, editor.view(id).buffer.location.?.path);
 }
 
 test "opening and viewport registration roll back together on allocation failure" {

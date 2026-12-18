@@ -5,11 +5,13 @@ const fuzzy = fie.fuzzy;
 const PickerMotion = fie.keymap.PickerMotion;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
+const path_label = @import("path_label.zig");
 
 /// Streaming workspace file picker state. Discovery runs in `walk`; keep the
 /// picker at a stable address from `start` through `deinit`. Raw paths stay
-/// as filesystem bytes in `path`, while `label` is an owned, terminal-safe
-/// UTF-8 rendering of the same path.
+/// as filesystem bytes in `path`, while `label` is a terminal-safe UTF-8
+/// rendering of the same path, allocated in the picker arena when escaping
+/// is needed.
 pub const FilePicker = struct {
     pub const Candidate = struct {
         path: []const u8,
@@ -44,6 +46,8 @@ pub const FilePicker = struct {
 
     scanning: bool = false,
     failure: ?anyerror = null,
+    /// Directories discovery could not read before the walk ended.
+    skipped: usize = 0,
     selected: usize = 0,
     top: usize = 0,
     height: usize = 0,
@@ -79,6 +83,7 @@ pub const FilePicker = struct {
         self.walk_done = false;
         self.scanning = true;
         self.failure = null;
+        self.skipped = 0;
         self.notify = notify;
     }
 
@@ -92,6 +97,7 @@ pub const FilePicker = struct {
                     self.failure = err;
                     self.scanning = false;
                     self.walk_done = true;
+                    self.skipped = self.walk.skippedDirectories();
                     break;
                 };
                 switch (result) {
@@ -99,6 +105,7 @@ pub const FilePicker = struct {
                     .done => {
                         self.scanning = false;
                         self.walk_done = true;
+                        self.skipped = self.walk.skippedDirectories();
                         break;
                     },
                     .batch => |batch| {
@@ -208,7 +215,7 @@ pub const FilePicker = struct {
     }
 
     fn addCandidate(self: *FilePicker, path: []const u8) !void {
-        const label = try escapedLabel(self.arena.allocator(), path);
+        const label = try path_label.escaped(self.arena.allocator(), path);
         try self.candidates.append(self.gpa, .{ .path = path, .label = label });
     }
 
@@ -268,74 +275,6 @@ pub const FilePicker = struct {
     }
 };
 
-fn hexDigit(n: u8) u8 {
-    return "0123456789abcdef"[n];
-}
-
-fn appendByteEscape(out: *std.ArrayList(u8), arena: Allocator, byte: u8) !void {
-    try out.appendSlice(arena, &.{ '\\', 'x', hexDigit(byte >> 4), hexDigit(byte & 0xf) });
-}
-
-fn nonPrintable(cp: u21) bool {
-    return cp < 0x20 or (cp >= 0x7f and cp <= 0x9f) or
-        cp == 0x061c or cp == 0x200e or cp == 0x200f or
-        (cp >= 0x202a and cp <= 0x202e) or
-        (cp >= 0x2066 and cp <= 0x2069) or
-        cp == 0x2028 or cp == 0x2029 or cp == 0xfeff;
-}
-
-/// Render filesystem bytes as UTF-8 that cannot emit terminal controls.
-/// Invalid UTF-8 bytes and control/non-printable scalars use escapes.
-fn escapedLabel(arena: Allocator, raw: []const u8) ![]const u8 {
-    if (std.unicode.Utf8View.init(raw)) |view| {
-        var it = view.iterator();
-        const safe = while (it.nextCodepoint()) |cp| {
-            if (nonPrintable(cp)) break false;
-        } else true;
-        if (safe) return raw;
-    } else |_| {}
-    var out: std.ArrayList(u8) = .empty;
-    try out.ensureTotalCapacity(arena, raw.len);
-    var i: usize = 0;
-    while (i < raw.len) {
-        const byte = raw[i];
-        if (byte < 0x80) {
-            if (nonPrintable(byte)) {
-                try appendByteEscape(&out, arena, byte);
-            } else {
-                try out.append(arena, byte);
-            }
-            i += 1;
-            continue;
-        }
-        const len = std.unicode.utf8ByteSequenceLength(byte) catch {
-            try appendByteEscape(&out, arena, byte);
-            i += 1;
-            continue;
-        };
-        if (i + len > raw.len) {
-            try appendByteEscape(&out, arena, byte);
-            i += 1;
-            continue;
-        }
-        const sequence = raw[i..][0..len];
-        const cp = std.unicode.utf8Decode(sequence) catch {
-            try appendByteEscape(&out, arena, byte);
-            i += 1;
-            continue;
-        };
-        if (nonPrintable(cp)) {
-            var buf: [16]u8 = undefined;
-            const text = try std.fmt.bufPrint(&buf, "\\u{{{x}}}", .{cp});
-            try out.appendSlice(arena, text);
-        } else {
-            try out.appendSlice(arena, sequence);
-        }
-        i += len;
-    }
-    return out.toOwnedSlice(arena);
-}
-
 const testing = std.testing;
 
 const TestProgress = struct {
@@ -373,6 +312,31 @@ test "cancelling an undrained picker releases discovery backpressure" {
     try testing.expect(!picker.walk.task.isDone());
     picker.walk.cancel();
     try testing.expect(try picker.walk.take() == .done);
+}
+
+test "incomplete discovery keeps partial candidates and records skipped directories" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    if (std.os.linux.geteuid() == 0) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(testing.io, ".git", .default_dir);
+    try tmp.dir.createDir(testing.io, "blocked", .default_dir);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "visible.txt", .data = "" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "blocked/secret.txt", .data = "" });
+    try tmp.dir.setFilePermissions(testing.io, "blocked", .fromMode(0o000), .{});
+    defer tmp.dir.setFilePermissions(testing.io, "blocked", .default_dir, .{}) catch {};
+    var picker = try FilePicker.init(testing.allocator, testing.io, tmp.dir);
+    defer picker.deinit();
+    var progress: TestProgress = .{};
+    try picker.start(.{ .context = &progress, .wake = TestProgress.wake });
+    while (picker.scanning) {
+        progress.ready.reset();
+        try picker.poll("");
+        if (picker.scanning) try progress.wait();
+    }
+    try testing.expect(picker.failure == null);
+    try testing.expectEqual(@as(usize, 1), picker.skipped);
+    try testing.expectEqualStrings("visible.txt", picker.current().?);
 }
 
 test "discovery failure leaves existing ranked candidates available" {
@@ -447,10 +411,29 @@ test "invalid bytes and terminal controls stay separate from raw paths" {
     try testing.expectEqualStrings(raw, picker.current().?);
     try testing.expect(picker.results.items.len == 1);
 
-    const c1 = try escapedLabel(picker.arena.allocator(), "a\xc2\x9b" ++ "31mb");
+    const c1 = try path_label.escaped(picker.arena.allocator(), "a\xc2\x9b" ++ "31mb");
     try testing.expectEqualStrings("a\\u{9b}31mb", c1);
-    const unicode = try escapedLabel(picker.arena.allocator(), "x\xe2\x80\xa8y");
+    const unicode = try path_label.escaped(picker.arena.allocator(), "x\xe2\x80\xa8y");
     try testing.expectEqualStrings("x\\u{2028}y", unicode);
+}
+
+test "literal escape-looking names stay distinguishable from escaped bytes" {
+    var picker = try testPicker(&.{ "newline\nname", "literal\\x0aname", "back\\slash" });
+    defer picker.deinit();
+    const newline = picker.candidates.items[0];
+    const literal = picker.candidates.items[1];
+    const backslash = picker.candidates.items[2];
+    try testing.expectEqualStrings("newline\nname", newline.path);
+    try testing.expectEqualStrings("literal\\x0aname", literal.path);
+    try testing.expectEqualStrings("back\\slash", backslash.path);
+    try testing.expectEqualStrings("newline\\x0aname", newline.label);
+    try testing.expectEqualStrings("literal\\\\x0aname", literal.label);
+    try testing.expectEqualStrings("back\\\\slash", backslash.label);
+    try testing.expect(!std.mem.eql(u8, newline.label, literal.label));
+    try picker.filter("x0a");
+    try testing.expectEqual(2, picker.results.items.len);
+    try picker.filter("literal");
+    try testing.expectEqualStrings("literal\\x0aname", picker.current().?);
 }
 
 fn pumpPreview(picker: *FilePicker, editor: *const fie.editor.Editor, progress: *TestProgress) !void {

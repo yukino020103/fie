@@ -17,8 +17,17 @@ const capacity = 16;
 pub const Result = union(enum) {
     pending,
     buffer: BufferId,
-    document: struct { doc: *const Document, truncated: bool, syntax: ?*Syntax },
+    document: struct {
+        doc: *const Document,
+        truncated: bool,
+        syntax: ?*Syntax,
+        /// Set when parsing for a known language failed; null otherwise.
+        syntax_error: ?anyerror,
+    },
+    /// A NUL byte appeared within the inspected prefix (at most 64 KiB).
     binary,
+    /// The inspected prefix (at most 64 KiB) is not valid UTF-8.
+    invalid_utf8,
     unavailable: anyerror,
 };
 
@@ -59,11 +68,21 @@ const Entry = struct {
     identity: []u8,
     snapshot: *Snapshot,
     parsed: ?Parsed = null,
+    failed_lang: ?*const language.Language = null,
+    parse_error: ?anyerror = null,
     used: u64,
 
     fn syntaxFor(self: *Entry, lang: ?*const language.Language) ?*Syntax {
         if (self.parsed) |*parsed| {
             if (parsed.lang == lang) return &parsed.syntax;
+        }
+        return null;
+    }
+
+    fn syntaxError(self: *const Entry, lang: ?*const language.Language) ?anyerror {
+        const target = lang orelse return null;
+        if (self.failed_lang) |failed| {
+            if (failed == target) return self.parse_error;
         }
         return null;
     }
@@ -189,6 +208,11 @@ const ParseJob = struct {
     deadline: Io.Clock.Timestamp,
 };
 
+const ParseOutcome = union(enum) {
+    syntax: Syntax,
+    failed: anyerror,
+};
+
 /// All handoffs use Preview.mutex. An active job retains its pin until
 /// the owner consumes its result, including failures and stale completions.
 const Highlighter = struct {
@@ -198,7 +222,7 @@ const Highlighter = struct {
     pending: ?ParseJob = null,
     active: ?ParseJob = null,
     done: bool = false,
-    result: ?Syntax = null,
+    result: ?ParseOutcome = null,
 
     fn run(owner: *Preview) void {
         const self = &owner.highlighter;
@@ -223,9 +247,12 @@ const Highlighter = struct {
             self.active = job;
             owner.mutex.unlock(io);
 
-            const parsed = self.parse(job) catch null;
+            const outcome: ParseOutcome = if (self.parse(job)) |syntax|
+                .{ .syntax = syntax }
+            else |err|
+                .{ .failed = err };
             owner.mutex.lockUncancelable(io);
-            self.result = parsed;
+            self.result = outcome;
             self.done = true;
             owner.mutex.unlock(io);
             if (owner.notify) |hook| hook.wake(hook.context);
@@ -244,6 +271,7 @@ const Selection = union(enum) {
     buffer: BufferId,
     disk: usize,
     binary,
+    invalid_utf8,
     unavailable: anyerror,
 };
 
@@ -375,7 +403,8 @@ pub const Preview = struct {
                 if (cached) |i| self.cache.remove(self.gpa, i);
                 work.deinit(self.gpa);
                 self.selection = switch (err) {
-                    error.BinaryFile, error.InvalidUtf8 => .binary,
+                    error.BinaryFile => .binary,
+                    error.InvalidUtf8 => .invalid_utf8,
                     else => .{ .unavailable = err },
                 };
                 return;
@@ -396,13 +425,16 @@ pub const Preview = struct {
             .pending => .pending,
             .buffer => |id| .{ .buffer = id },
             .binary => .binary,
+            .invalid_utf8 => .invalid_utf8,
             .unavailable => |err| .{ .unavailable = err },
             .disk => |i| blk: {
                 const entry = &self.cache.entries[i].?;
+                const syntax = entry.syntaxFor(self.lang);
                 break :blk .{ .document = .{
                     .doc = &entry.snapshot.doc,
                     .truncated = entry.snapshot.truncated,
-                    .syntax = entry.syntaxFor(self.lang),
+                    .syntax = syntax,
+                    .syntax_error = if (syntax == null) entry.syntaxError(self.lang) else null,
                 } };
             },
         };
@@ -410,7 +442,17 @@ pub const Preview = struct {
 
     fn schedule(self: *Preview, snapshot: *Snapshot, lang: *const language.Language) void {
         const high = &self.highlighter;
-        if (!high.task.isActive()) high.task.start(self.io, Highlighter.run, .{self}) catch return;
+        if (!high.task.isActive()) high.task.start(self.io, Highlighter.run, .{self}) catch |err| {
+            for (&self.cache.entries) |*slot| {
+                if (slot.*) |*entry| {
+                    if (entry.snapshot != snapshot) continue;
+                    entry.failed_lang = lang;
+                    entry.parse_error = err;
+                    return;
+                }
+            }
+            return;
+        };
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         if (high.active) |active| {
@@ -431,7 +473,7 @@ pub const Preview = struct {
             return;
         }
         const job = high.active.?;
-        var result = high.result;
+        const result = high.result;
         high.result = null;
         high.active = null;
         high.done = false;
@@ -439,22 +481,43 @@ pub const Preview = struct {
         self.mutex.unlock(self.io);
         defer job.snapshot.release(self.gpa);
 
-        if (result) |*syntax| {
-            // An address stays unique while pinned, even if a new snapshot
-            // has the same path, timestamp, length and document version.
-            for (&self.cache.entries, 0..) |*slot, i| {
-                if (slot.*) |*entry| {
-                    if (entry.snapshot != job.snapshot) continue;
-                    if (self.selection) |selected| {
-                        if (selected == .disk and selected.disk == i and
-                            self.lang != job.lang and entry.syntaxFor(self.lang) != null) break;
+        if (result) |outcome| {
+            switch (outcome) {
+                .syntax => |syntax| {
+                    var tree = syntax;
+                    // An address stays unique while pinned, even if a new
+                    // snapshot has the same path, timestamp, length and version.
+                    for (&self.cache.entries, 0..) |*slot, i| {
+                        if (slot.*) |*entry| {
+                            if (entry.snapshot != job.snapshot) continue;
+                            if (self.selection) |selected| {
+                                if (selected == .disk and selected.disk == i and
+                                    self.lang != job.lang and entry.syntaxFor(self.lang) != null) break;
+                            }
+                            if (entry.parsed) |*old| old.syntax.deinit(self.gpa);
+                            entry.parsed = .{ .lang = job.lang, .syntax = tree };
+                            entry.failed_lang = null;
+                            entry.parse_error = null;
+                            return;
+                        }
                     }
-                    if (entry.parsed) |*old| old.syntax.deinit(self.gpa);
-                    entry.parsed = .{ .lang = job.lang, .syntax = syntax.* };
-                    return;
-                }
+                    tree.deinit(self.gpa);
+                },
+                .failed => |err| {
+                    for (&self.cache.entries, 0..) |*slot, i| {
+                        if (slot.*) |*entry| {
+                            if (entry.snapshot != job.snapshot) continue;
+                            if (self.selection) |selected| {
+                                if (selected == .disk and selected.disk == i and
+                                    self.lang != job.lang and entry.syntaxFor(self.lang) != null) break;
+                            }
+                            entry.failed_lang = job.lang;
+                            entry.parse_error = err;
+                            return;
+                        }
+                    }
+                },
             }
-            syntax.deinit(self.gpa);
         }
     }
 
@@ -660,14 +723,43 @@ test "preview handles empty, binary, invalid UTF-8, mixed line endings and non-r
 
     try writeAt(tmp.dir, "", 100);
     try expectText(try progress.select(&preview, &editor, "foo"), "");
-    for ([_][]const u8{ "a\x00b", "\xff", "incomplete\xe2\x82" }) |bytes| {
+    try writeAt(tmp.dir, "a\x00b", 100);
+    const binary = try progress.select(&preview, &editor, "foo");
+    try testing.expect(binary == .binary);
+    for ([_][]const u8{ "\xff", "incomplete\xe2\x82" }) |bytes| {
         try writeAt(tmp.dir, bytes, 100);
-        try testing.expect(try progress.select(&preview, &editor, "foo") == .binary);
+        const invalid = try progress.select(&preview, &editor, "foo");
+        try testing.expect(invalid == .invalid_utf8);
     }
     try writeAt(tmp.dir, "a\r\nb\n", 100);
     try expectText(try progress.select(&preview, &editor, "foo"), "a\r\nb\n");
     const directory = try progress.select(&preview, &editor, ".");
     try testing.expectEqual(error.NotRegularFile, directory.unavailable);
+}
+
+test "preview checks for a NUL byte only inside the first 64 KiB" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var editor: Editor = .init(testing.allocator, testing.io, tmp.dir, &keymap.default);
+    defer editor.deinit();
+    var progress: Progress = .{};
+    var preview: Preview = undefined;
+    try preview.start(testing.allocator, testing.io, tmp.dir, progress.notify());
+    defer preview.deinit();
+
+    var bytes: [max_bytes + 1]u8 = @splat('x');
+    bytes[max_bytes] = 0;
+    try writeAt(tmp.dir, &bytes, 100);
+    const tail = try progress.select(&preview, &editor, "foo");
+    try testing.expect(tail == .document);
+    try testing.expect(tail.document.truncated);
+    try expectText(tail, bytes[0..max_bytes]);
+
+    bytes[max_bytes] = 'x';
+    bytes[max_bytes - 1] = 0;
+    try writeAt(tmp.dir, &bytes, 110);
+    const prefix = try progress.select(&preview, &editor, "foo");
+    try testing.expect(prefix == .binary);
 }
 
 test "preview truncates at a whole UTF-8 character, not an exact fit or a partial CRLF" {
@@ -767,9 +859,54 @@ test "show text immediately, wake for syntax while idle, and match the selected 
     try testing.expect(preview.current().?.document.syntax != null);
     const untyped = try progress.select(&preview, &editor, "foo");
     try testing.expect(untyped.document.syntax == null);
+    try testing.expect(untyped.document.syntax_error == null);
     const revisited = try progress.select(&preview, &editor, "alias.zig");
     try testing.expect(revisited.document.syntax != null);
+    try testing.expect(revisited.document.syntax_error == null);
     try testing.expectEqual(0, editor.buffers.count());
+}
+
+test "a failed syntax parse is reported and cleared by a later parse" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var editor: Editor = .init(testing.allocator, testing.io, tmp.dir, &keymap.default);
+    defer editor.deinit();
+    var failing = testing.FailingAllocator.init(testing.allocator, .{});
+    var progress: Progress = .{};
+    var preview: Preview = undefined;
+    try preview.start(failing.allocator(), testing.io, tmp.dir, progress.notify());
+    defer preview.deinit();
+
+    try writeAt(tmp.dir, "const answer = 42;\n", 100);
+    try tmp.dir.symLink(testing.io, "foo", "plain.txt", .{});
+    try tmp.dir.symLink(testing.io, "foo", "code.zig", .{});
+    // Cache the document under a language-less alias first.
+    const plain = try progress.select(&preview, &editor, "plain.txt");
+    try expectText(plain, "const answer = 42;\n");
+    try testing.expect(plain.document.syntax == null);
+    try testing.expect(plain.document.syntax_error == null);
+
+    // Stage the same identity under a known language, then fail the parse.
+    try preview.request(".", "code.zig");
+    preview.deadline = .now(testing.io, .awake);
+    try progress.wait();
+    preview.finishRead(&editor);
+    try progress.wait();
+    failing.fail_index = failing.alloc_index;
+    preview.finishRead(&editor);
+    try progress.wait();
+    preview.poll(&editor);
+    const failed = preview.current().?.document;
+    try testing.expect(failed.syntax == null);
+    try testing.expectEqual(error.OutOfMemory, failed.syntax_error.?);
+
+    failing.fail_index = std.math.maxInt(usize);
+    _ = try progress.select(&preview, &editor, "code.zig");
+    try progress.wait();
+    preview.poll(&editor);
+    const colored = preview.current().?.document;
+    try testing.expect(colored.syntax != null);
+    try testing.expect(colored.syntax_error == null);
 }
 
 test "a delayed parse result cannot attach after eviction and reload of the same identity" {

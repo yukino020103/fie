@@ -3,6 +3,7 @@ const fie = @import("fie");
 const Editor = fie.editor.Editor;
 const BufferId = fie.editor.BufferId;
 const Allocator = std.mem.Allocator;
+const path_label = @import("path_label.zig");
 
 /// Modal snapshot of open buffer names. File paths remain valid while the
 /// picker owns input; neither views nor pointers into the editor maps are held.
@@ -41,12 +42,12 @@ pub const Picker = struct {
         const alternate = if (editor.previous) |id| editor.bufferId(id) else null;
         var next: usize = @intFromBool(alternate != null);
         for (editor.buffers.keys(), editor.buffers.values()) |id, buffer| {
-            const name = if (buffer.location) |file| blk: {
-                // A filesystem path need not be UTF-8. Use a searchable
-                // escaped label for such paths instead of rejecting the list.
-                if (std.unicode.utf8ValidateSlice(file.path)) break :blk file.path;
-                break :blk try std.fmt.allocPrint(gpa, "{f}", .{std.zig.fmtString(file.path)});
-            } else try std.fmt.allocPrint(gpa, "[scratch {d}]", .{@backingInt(id)});
+            const name = if (buffer.location) |file|
+                // A filesystem path need not be UTF-8 or printable. Show the
+                // same unambiguous escaped label used by the file picker.
+                try path_label.escaped(gpa, file.path)
+            else
+                try std.fmt.allocPrint(gpa, "[scratch {d}]", .{@backingInt(id)});
             items[if (id == alternate) 0 else next] = .{ .id = id, .name = name };
             if (id != alternate) next += 1;
         }
@@ -151,4 +152,41 @@ test "picker half pages count visible results, clamp at edges and stay visible a
     try std.testing.expectEqual(editor.buffers.keys()[11], picker.visible(4)[3].id);
     for (0..20) |_| picker.navigate(.page_up);
     try std.testing.expectEqual(editor.buffers.keys()[0], picker.visible(4)[0].id);
+}
+
+test "buffer labels escape unusual paths while ids keep the raw path" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var editor = Editor.init(std.testing.allocator, std.testing.io, tmp.dir, &fie.keymap.default);
+    defer editor.deinit();
+    const newline = try editor.open("dir/new\nline.zig");
+    const literal = try editor.open("dir/literal\\x0aline.zig");
+    const ordinary = try editor.open("dir/λ.zig");
+    const invalid = try editor.open("dir/bad\xff.zig");
+    var picker = try Picker.init(&editor);
+    defer picker.deinit();
+    const expected = [_][]const u8{
+        "dir/new\\x0aline.zig",
+        "dir/literal\\\\x0aline.zig",
+        "dir/λ.zig",
+        "dir/bad\\xff.zig",
+    };
+    try std.testing.expectEqual(expected.len, picker.items.len);
+    for (expected) |name| {
+        var found = false;
+        for (picker.items) |item| {
+            if (std.mem.eql(u8, item.name, name)) found = true;
+        }
+        try std.testing.expect(found);
+    }
+    try std.testing.expectEqualStrings("dir/new\nline.zig", editor.view(newline).buffer.location.?.path);
+    try std.testing.expectEqualStrings("dir/literal\\x0aline.zig", editor.view(literal).buffer.location.?.path);
+    try std.testing.expectEqualStrings("dir/λ.zig", editor.view(ordinary).buffer.location.?.path);
+    try std.testing.expectEqualStrings("dir/bad\xff.zig", editor.view(invalid).buffer.location.?.path);
+    try picker.filter("literal");
+    try std.testing.expectEqual(editor.bufferId(literal), picker.current().?);
+    try picker.filter("λ");
+    try std.testing.expectEqual(editor.bufferId(ordinary), picker.current().?);
+    try picker.filter("xff");
+    try std.testing.expectEqual(editor.bufferId(invalid), picker.current().?);
 }

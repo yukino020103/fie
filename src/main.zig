@@ -1,5 +1,6 @@
 const std = @import("std");
 const app = @import("tui/app.zig");
+const path_label = @import("tui/path_label.zig");
 const fie = @import("fie");
 
 pub const panic = @import("tui/terminal.zig").Panic;
@@ -32,7 +33,8 @@ pub fn main(init: std.process.Init) !u8 {
             return 0;
         }
         _ = editor.open(path) catch |err| {
-            std.debug.print("fie: {f}: {s}\n", .{ std.zig.fmtString(path), @errorName(err) });
+            const label = try path_label.escaped(init.arena.allocator(), path);
+            std.debug.print("fie: {s}: {s}\n", .{ label, @errorName(err) });
             return 1;
         };
     }

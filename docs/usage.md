@@ -253,9 +253,15 @@ root. The [file picker](../src/tui/file_picker.zig) starts from the editor's
 working directory. The root is the closest enclosing directory with a `.git`
 or `.jj` marker, or the working directory when there is none. Hidden and ignored
 entries are excluded. The popup shows the safe root path, a
-`matches/discovered` count and `scanning`, `complete` or `error` status.
-Paths with invalid UTF-8 or terminal controls are rendered safely, never
-written raw. On wide terminals the selected file appears beside the list.
+`matches/discovered` count and scan status. `incomplete` means the walker
+reported skipped directories; `error` means the walk failed. Both keep
+the results already found. Hidden and ignored entries don't count as errors.
+The pickers, status and messages display a literal backslash as `\\`,
+invalid bytes and ASCII controls as `\xHH`, and invisible characters
+as `\u{hex}`. For example, a newline displays as `\x0a`, distinct from
+the literal characters `\\x0a`. These are display labels, not escapes
+to type in a command. On wide terminals the selected file appears beside
+the list.
 
 - Typing filters and ranks paths with the same [fuzzy matcher](workspace.md#fuzzy-matching)
   and highlights the matched characters. `Ctrl-n` / `Ctrl-p` or Down / Up

@@ -3,17 +3,20 @@ const Io = std.Io;
 
 /// A joinable handle for void-returning work running through `std.Io`.
 ///
-/// Keep the Task at a stable address from `start` until `join` or
-/// `cancelAndJoin` returns: the worker holds a pointer to its completion flag.
-/// One owner calls `start`, `join` and `cancelAndJoin`; `isDone` may be read
-/// from any thread.
+/// Keep the Task at a stable address from a successful `start` until `join`
+/// or `cancelAndJoin` returns: the worker holds a pointer to the Task's
+/// completion flag, and the stored future is awaited or cancelled through the
+/// handle. One owner calls `start`, `isActive`, `join` and `cancelAndJoin`;
+/// `isDone` may be read from any thread. Task carries neither results nor
+/// errors: producers catch errors and record them where the owner polls them.
 pub const Task = struct {
     future: ?Io.Future(void) = null,
     done: std.atomic.Value(bool) = .init(true),
 
     /// Start `function(args)` on a concurrent Io worker. `function` must return
-    /// void or an error union whose payload is void; error results are discarded.
-    /// On failure the handle remains inactive and can be started again.
+    /// void; catch and report errors inside the producer so the owner can poll
+    /// them. On failure to start, the handle remains inactive and can be
+    /// started again.
     pub fn start(
         self: *Task,
         io: Io,
@@ -21,19 +24,7 @@ pub const Task = struct {
         args: std.meta.ArgsTuple(@TypeOf(function)),
     ) Io.ConcurrentError!void {
         const Return = @typeInfo(@TypeOf(function)).@"fn".return_type.?;
-        comptime {
-            switch (@typeInfo(Return)) {
-                .void => {},
-                .error_union => |info| {
-                    if (info.payload != void) {
-                        @compileError("Task functions must return void or an error union with void payload");
-                    }
-                },
-                else => {
-                    @compileError("Task functions must return void or an error union with void payload");
-                },
-            }
-        }
+        if (Return != void) @compileError("Task functions must return void; report errors at the producer");
 
         std.debug.assert(self.future == null);
         const Args = @TypeOf(args);
@@ -43,13 +34,7 @@ pub const Task = struct {
 
             fn run(call: @This()) void {
                 defer call.task.done.store(true, .release);
-                switch (@typeInfo(Return)) {
-                    .void => @call(.auto, function, call.args),
-                    .error_union => {
-                        @call(.auto, function, call.args) catch {};
-                    },
-                    else => unreachable,
-                }
+                @call(.auto, function, call.args);
             }
         };
 
@@ -85,8 +70,9 @@ pub const Task = struct {
 
     /// Request cooperative cancellation, then wait for the task to return.
     /// The function must reach a cancellation point (such as a cancelable Io
-    /// wait or `checkCancel`) or finish on its own. Idempotent and a no-op when
-    /// the handle is inactive.
+    /// wait or `checkCancel`) or finish on its own, and handle `error.Canceled`
+    /// itself before returning. Idempotent and a no-op when the handle is
+    /// inactive.
     pub fn cancelAndJoin(self: *Task, io: Io) void {
         if (self.future) |*future| {
             future.cancel(io);
@@ -143,11 +129,10 @@ test "Task cancelAndJoin cancels a cooperative cancellation point" {
         block: Io.Event = .unset,
         canceled: std.atomic.Value(bool) = .init(false),
 
-        fn run(ctx: *@This(), task_io: Io) Io.Cancelable!void {
+        fn run(ctx: *@This(), task_io: Io) void {
             ctx.started.set(task_io);
             ctx.block.wait(task_io) catch |err| {
-                ctx.canceled.store(true, .release);
-                return err;
+                ctx.canceled.store(err == error.Canceled, .release);
             };
         }
     };
