@@ -393,7 +393,7 @@ const Decoder = struct {
                         try self.reject(sink, &pos, len);
                         continue;
                     }
-                    if (result.event) |event| try sink.emit(event);
+                    if (result.event) |event| try sink.emit(restoreReportedKey(input[0..len], event));
                     pos += len;
                     continue;
                 },
@@ -711,6 +711,27 @@ pub const Terminal = struct {
     }
 };
 
+/// Vaxis replaces a shift-only ASCII CSI u key's alternate and text with an
+/// uppercased codepoint when the sequence omits its text field. Keep the
+/// alternate key the terminal actually reported.
+fn restoreReportedKey(raw: []const u8, event: vaxis.Event) vaxis.Event {
+    if (event != .key_press or !event.key_press.mods.shift or raw[raw.len - 1] != 'u') return event;
+    var key = event.key_press;
+    if (key.text == null or key.codepoint > 0x7e) return event;
+    const seq = if (raw[1] == 0x1b) raw[1..] else raw;
+    if (seq[1] != '[') return event;
+    const semi = std.mem.indexOfScalar(u8, seq, ';') orelse return event;
+    // Never override explicit text from the terminal.
+    if (std.mem.indexOfScalarPos(u8, seq, semi + 1, ';') != null) return event;
+    var params = std.mem.splitScalar(u8, seq[2..semi], ':');
+    _ = params.first();
+    const shifted = std.fmt.parseUnsigned(u21, params.next() orelse return event, 10) catch return event;
+    if (!std.unicode.utf8ValidCodepoint(shifted)) return event;
+    key.shifted_codepoint = shifted;
+    key.text = null;
+    return .{ .key_press = key };
+}
+
 fn translate(key: vaxis.Key) ?Event {
     const mods = key.mods;
     if (mods.super or mods.hyper or mods.meta) return null;
@@ -739,7 +760,12 @@ fn translate(key: vaxis.Key) ?Event {
             }
             // Function keys are encoded in Unicode's private use area.
             if (key.codepoint >= vaxis.Key.insert and key.codepoint <= vaxis.Key.iso_level_5_shift) return null;
-            const cp = if (mods.shift) key.shifted_codepoint orelse key.codepoint else key.codepoint;
+            // Kitty may send Alt-Shift-c as just 'c' and modifiers.
+            // Dropping Shift would turn add-cursor into destructive Alt-c.
+            const cp = if (mods.shift)
+                key.shifted_codepoint orelse if (key.codepoint <= 0x7f) std.ascii.toUpper(@intCast(key.codepoint)) else key.codepoint
+            else
+                key.codepoint;
             if (cp < 0x20 or !std.unicode.utf8ValidCodepoint(cp)) return null;
             break :char .{ .char = cp };
         },
@@ -873,6 +899,19 @@ test "terminal input distinguishes shortcuts, produced characters and non-charac
     try std.testing.expect(translate(.{ .codepoint = 'q', .mods = .{ .super = true } }) == null);
 }
 
+test "translation keeps shifted punctuation and non-ASCII characters" {
+    try std.testing.expectEqual(Key.char('!'), translate(.{ .codepoint = '1', .mods = .{ .shift = true }, .shifted_codepoint = '!', .text = "!" }).?.key);
+    try std.testing.expectEqual(Key.char('!'), translate(.{ .codepoint = '1', .mods = .{ .shift = true }, .shifted_codepoint = '!' }).?.key);
+    try std.testing.expectEqual(Key.char(':'), translate(.{ .codepoint = ';', .mods = .{ .shift = true }, .text = ":" }).?.key);
+    try std.testing.expectEqual(Key.char('É'), translate(.{ .codepoint = 'é', .mods = .{ .shift = true }, .shifted_codepoint = 'É' }).?.key);
+    try std.testing.expectEqual(Key.char('É'), translate(.{ .codepoint = 'é', .mods = .{ .shift = true }, .text = "É" }).?.key);
+    // Missing alternate keys and text leave only the base key, never a
+    // guessed US-layout shifted character.
+    try std.testing.expectEqual(Key.char(';'), translate(.{ .codepoint = ';', .mods = .{ .shift = true } }).?.key);
+    try std.testing.expectEqual(Key.char('1'), translate(.{ .codepoint = '1', .mods = .{ .shift = true } }).?.key);
+    try std.testing.expectEqual(Key.char('é'), translate(.{ .codepoint = 'é', .mods = .{ .shift = true } }).?.key);
+}
+
 const TestSink = struct {
     gpa: std.mem.Allocator,
     keys: std.ArrayList(Key) = .empty,
@@ -910,6 +949,56 @@ const TestSink = struct {
 fn expectKeys(sink: *const TestSink, expected: []const Key) !void {
     try std.testing.expectEqual(expected.len, sink.keys.items.len);
     for (expected, sink.keys.items) |want, got| try std.testing.expect(want.eql(got));
+}
+
+test "Kitty Alt-Shift-c without alternate codes adds a cursor instead of changing text" {
+    const fie = @import("fie");
+    const gpa = std.testing.allocator;
+    var decoder = Decoder.init(gpa, null);
+    defer decoder.deinit();
+    var sink: TestSink = .{ .gpa = gpa };
+    defer sink.deinit();
+    _ = try decoder.feed("\x1b[99;4u", &sink, false);
+    try expectKeys(&sink, &.{Key.altChar('C')});
+    var editor = fie.editor.Editor.init(gpa, std.testing.io, .cwd(), &fie.keymap.default);
+    defer editor.deinit();
+    const view = editor.view(try editor.scratch());
+    try view.pasteText("a\nb");
+    try editor.handle(.char(';'), .{});
+    const version = view.buffer.document.version;
+    try editor.handle(sink.keys.items[0], .{});
+    try std.testing.expectEqual(version, view.buffer.document.version);
+    try std.testing.expectEqual(2, view.selectionSet().items.items.len);
+}
+
+test "Kitty shifted keys prefer explicit text, then the reported alternate" {
+    const gpa = std.testing.allocator;
+    var decoder = Decoder.init(gpa, null);
+    defer decoder.deinit();
+    var sink: TestSink = .{ .gpa = gpa };
+    defer sink.deinit();
+
+    // Shifted punctuation and non-ASCII with the alternate key but no text.
+    _ = try decoder.feed("\x1b[59:58;2u", &sink, false);
+    _ = try decoder.feed("\x1b[49:33;2u", &sink, false);
+    _ = try decoder.feed("\x1b[233:201;2u", &sink, false);
+    _ = try decoder.feed("\x1b\x1b[59:58;2u", &sink, false);
+    // Missing alternate keys and text report the base key only.
+    _ = try decoder.feed("\x1b[59;2u", &sink, false);
+    _ = try decoder.feed("\x1b[59:58;2;8364u", &sink, false);
+    // Legacy terminals send the produced UTF-8 characters directly.
+    _ = try decoder.feed("!\u{e9}", &sink, false);
+
+    try expectKeys(&sink, &.{
+        Key.char(':'),
+        Key.char('!'),
+        Key.char('É'),
+        .{ .code = .{ .char = ':' }, .alt = true },
+        Key.char(';'),
+        Key.char('€'),
+        Key.char('!'),
+        Key.char('é'),
+    });
 }
 
 test "SS3 and the Alt prefix never expose the tail of the next sequence" {

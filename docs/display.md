@@ -104,6 +104,10 @@ terminal, dispatches events and reveals the cursor before drawing.
 - Key presses become [fie keys](../src/key.zig). Text containing several
   Unicode scalars and bracketed pastes arrive separately from key bindings.
   The application consumes borrowed text before asking for the next event.
+- Shifted punctuation and non-ASCII keys use the text reported by the
+  terminal, then the shifted key if available. Without either, fie
+  cannot infer a keyboard layout. For example, Shift and `;` without a
+  reported alternate need not mean `:`.
 - On POSIX a bracketed paste reaches the application as one event however
   it was split: Vaxis hands over a paste longer than its 16 MiB
   `paste_limit` in pieces, and the [decoder](../src/tui/terminal.zig)

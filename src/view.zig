@@ -143,16 +143,21 @@ pub const View = struct {
     }
 
     pub fn typeCharacter(self: *View, c: u21) !void {
+        if (TextTransform.typeBracket(c)) |edit| {
+            try self.buffer.edit(self.selections, edit);
+            return;
+        }
         var bytes: [4]u8 = undefined;
         const len = std.unicode.utf8Encode(c, &bytes) catch unreachable;
         try self.buffer.edit(self.selections, .typeAtCursor(bytes[0..len]));
     }
 
     /// Carry out `action`. Moves by characters, lines or words and line
-    /// selection multiply by `count`, as do half-page jumps. Searches count
-    /// matches, undo and redo repeat, paste and replace repeat each value,
-    /// and `await_register` keeps it for the next key; other actions ignore it.
-    /// Visual motions need a text width; half-page jumps need a viewport.
+    /// selection multiply by `count`, as do half-page jumps. Adding cursors
+    /// adds `count` of them. Searches count matches, undo and redo repeat,
+    /// paste and replace repeat each value, and `await_register` keeps it for
+    /// the next key; other actions ignore it. Visual motions need a text
+    /// width; half-page jumps need a viewport.
     pub fn perform(self: *View, act: Action, count: ?usize, register: ?u21, context: Context) !void {
         const times = count orelse 1;
         switch (act) {
@@ -169,6 +174,7 @@ pub const View = struct {
                     if (self.buffer.history.position == self.buffer.history.entries.items.len) break;
                     try self.buffer.redo();
                 },
+                .add_cursor => |direction| try self.buffer.addCursors(self.selections, direction, times),
             },
             .selections => |selection_transform| self.buffer.select(self.selections, switch (selection_transform) {
                 .move => |m| move: {
@@ -206,6 +212,7 @@ pub const View = struct {
                     self.count = count;
                 },
                 .append => try self.append(),
+                .newline => |kind| try self.newline(kind),
             },
             .search => |request| {
                 const state = self.search_state;
@@ -347,6 +354,78 @@ pub const View = struct {
         self.appending = true;
     }
 
+    /// Prepare each line's indent before editing, while offsets still refer
+    /// to the original text. Cache each line's original indent so cursors on
+    /// one line choose expansion independently and share an expanded text.
+    fn newline(self: *View, kind: action.Newline) !void {
+        const doc = &self.buffer.document;
+        const items = self.selectionSet().items.items;
+        var arena = std.heap.ArenaAllocator.init(self.buffer.gpa);
+        defer arena.deinit();
+        const temp = arena.allocator();
+        var single: [1][]const u8 = undefined;
+        const texts: [][]const u8 = if (items.len == 1) &single else try temp.alloc([]const u8, items.len);
+        var scratch: [256]u8 = undefined;
+        var available: []u8 = &scratch;
+        var line_start: usize = std.math.maxInt(usize);
+        var plain: []const u8 = "";
+        var expanded: ?[]const u8 = null;
+        var i = items.len;
+        while (i > 0) {
+            i -= 1;
+            const sel = items[i];
+            const at = switch (kind) {
+                .split => sel.cursor(doc),
+                .above => sel.range().start,
+                .below => if (sel.isEmpty()) sel.head else doc.previousBoundary(sel.range().end) catch unreachable,
+            };
+            // The rightmost split needs the longest prefix on this line.
+            if (at < line_start) {
+                const line = doc.lineAt(at) catch unreachable;
+                line_start = line.start;
+                const limit = if (kind == .split) at else line.end;
+                var end = line.start;
+                while (end < limit) : (end += 1) {
+                    const byte = doc.rope.byteAt(end);
+                    if (byte != ' ' and byte != '\t') break;
+                }
+                const len = end - line.start;
+                const bytes = try takeScratch(&available, temp, len + 1);
+                bytes[if (kind == .split) 0 else len] = '\n';
+                if (len != 0) doc.rope.copyRange(line.start, if (kind == .split) bytes[1..] else bytes[0..len]);
+                plain = bytes;
+                expanded = null;
+            }
+            if (kind != .split) {
+                texts[i] = plain;
+            } else if (!transform.betweenPair(doc, at)) {
+                texts[i] = plain[0..@min(plain.len, at - line_start + 1)];
+            } else {
+                // A pair always follows the full indentation. Both new
+                // lines inherit it, but only the inner one gets a unit.
+                if (expanded == null) {
+                    const unit: []const u8 = if (std.mem.indexOfScalar(u8, plain, '\t') != null) "\t" else "    ";
+                    const bytes = try takeScratch(&available, temp, plain.len * 2 + unit.len);
+                    @memcpy(bytes[0..plain.len], plain);
+                    @memcpy(bytes[plain.len..][0..unit.len], unit);
+                    @memcpy(bytes[plain.len + unit.len ..], plain);
+                    expanded = bytes;
+                }
+                texts[i] = expanded.?;
+            }
+        }
+        try self.buffer.edit(self.selections, .{
+            .address = switch (kind) {
+                .split => .cursor,
+                .above => .line_start,
+                .below => .next_line,
+            },
+            .text = .{ .each = texts },
+            .placement = if (kind == .split) .keep else .select_last,
+            .typing = if (kind == .split) .newline else .literal,
+        });
+    }
+
     /// Insert mode is one undo step: entering it opens one, leaving closes
     /// it and gives back what `append` took in.
     fn enterMode(self: *View, mode: Mode) void {
@@ -385,6 +464,16 @@ pub const View = struct {
         self.register = null;
     }
 };
+
+/// Bytes for a newline edit, from `scratch` while it lasts, else from `temp`.
+fn takeScratch(scratch: *[]u8, temp: std.mem.Allocator, len: usize) std.mem.Allocator.Error![]u8 {
+    if (len <= scratch.*.len) {
+        const bytes = scratch.*[0..len];
+        scratch.* = scratch.*[len..];
+        return bytes;
+    }
+    return temp.alloc(u8, len);
+}
 
 /// Values each repeated `count` times; the values themselves when `count`
 /// is 1.
@@ -788,8 +877,8 @@ test "View enters insert mode six ways, as in Helix" {
         .{ .keys = "a", .text = "  fooX bar\nbaz", .after = .{ .anchor = 2, .head = 6 }, .began = .{ .anchor = 2, .head = 6 }, .other = .{ .anchor = 11, .head = 12 } },
         .{ .keys = "I", .text = "  Xfoo bar\nbaz", .after = .{ .anchor = 3, .head = 4 }, .began = .{ .anchor = 2, .head = 3 }, .other = .{ .anchor = 11, .head = 12 } },
         .{ .keys = "A", .text = "  foo barX\nbaz", .after = .{ .anchor = 10, .head = 11 }, .began = .{ .anchor = 9, .head = 10 }, .other = .{ .anchor = 11, .head = 12 } },
-        .{ .keys = "o", .text = "  foo bar\nX\nbaz", .after = .{ .anchor = 11, .head = 12 }, .began = .{ .anchor = 2, .head = 5 }, .other = .{ .anchor = 12, .head = 13 } },
-        .{ .keys = "O", .text = "X\n  foo bar\nbaz", .after = .{ .anchor = 1, .head = 2 }, .began = .{ .anchor = 2, .head = 5 }, .other = .{ .anchor = 12, .head = 13 } },
+        .{ .keys = "o", .text = "  foo bar\n  X\nbaz", .after = .{ .anchor = 13, .head = 14 }, .began = .{ .anchor = 2, .head = 5 }, .other = .{ .anchor = 14, .head = 15 } },
+        .{ .keys = "O", .text = "  X\n  foo bar\nbaz", .after = .{ .anchor = 3, .head = 4 }, .began = .{ .anchor = 2, .head = 5 }, .other = .{ .anchor = 14, .head = 15 } },
     };
     for (cases) |case| {
         var buffer = try Buffer.init(gpa, "  foo bar\nbaz", null);
@@ -930,6 +1019,76 @@ test "View opens lines below and above" {
     }
 }
 
+test "new lines inherit the source line's exact indentation at each cursor" {
+    const gpa = std.testing.allocator;
+    var registers: Registers = .init(gpa);
+    defer registers.deinit();
+    var state: search.Search = .{ .gpa = gpa };
+    defer state.deinit();
+    const Case = struct {
+        before: []const u8,
+        start: Selection,
+        second: ?usize = null,
+        keys: []const u8,
+        want: []const u8,
+    };
+    const indent: [300]u8 = @splat(' ');
+    for ([_]Case{
+        .{ .before = "\t  αb", .start = .point(5), .keys = "i<ret>", .want = "\t  α\n\t  Xb" },
+        .{ .before = "  \tword", .start = .point(1), .keys = "i<ret>", .want = " \n X \tword" },
+        .{ .before = "   a", .start = .point(1), .second = 3, .keys = "i<ret>", .want = " \n X  \n   Xa" },
+        .{ .before = &indent ++ "a", .start = .point(300), .keys = "O", .want = &indent ++ "X\n" ++ &indent ++ "a" },
+        .{ .before = "\t  \n", .start = .point(3), .keys = "i<ret>", .want = "\t  \n\t  X\n" },
+        .{ .before = "\t  ", .start = .point(3), .keys = "i<ret>", .want = "\t  \n\t  X" },
+        .{ .before = "  a\n\tb", .start = .point(2), .second = 5, .keys = "i<ret>", .want = "  \n  Xa\n\t\n\tXb" },
+        .{ .before = "  a\n\tb", .start = .point(2), .second = 5, .keys = "o", .want = "  a\n  X\n\tb\n\tX\n" },
+        .{ .before = "\tab", .start = .point(1), .second = 2, .keys = "O", .want = "\tX\n\tX\n\tab" },
+        .{ .before = "\tab", .start = .point(1), .second = 2, .keys = "o", .want = "\tab\n\tX\n\tX\n" },
+        .{ .before = " a\n\tb\nc", .start = .{ .anchor = 6, .head = 1 }, .keys = "vo", .want = " a\n\tb\n\tX\nc" },
+        .{ .before = " a\n\tb\nc", .start = .{ .anchor = 6, .head = 1 }, .keys = "vO", .want = " X\n a\n\tb\nc" },
+        // A second newline separates the closer from the indented cursor.
+        .{ .before = "", .start = .point(0), .keys = "i{<ret>", .want = "{\n    X\n}" },
+        .{ .before = "  f()", .start = .point(4), .keys = "i<ret>", .want = "  f(\n      X\n  )" },
+        .{ .before = "\t  [[]];", .start = .point(5), .keys = "i<ret>", .want = "\t  [[\n\t  \tX\n\t  ]];" },
+        .{ .before = "α\n", .start = .point(0), .keys = "a[<ret>", .want = "α[\n    X\n]\n" },
+        .{ .before = "  (]", .start = .point(3), .keys = "i<ret>", .want = "  (\n  X]" },
+        .{ .before = " { }", .start = .point(2), .keys = "i<ret>", .want = " {\n X }" },
+        // The same line can need both an expansion and an ordinary split.
+        .{ .before = " {}ab", .start = .point(2), .second = 4, .keys = "i<ret>", .want = " {\n     X\n }a\n Xb" },
+        .{ .before = " ab{}", .start = .point(2), .second = 4, .keys = "i<ret>", .want = " a\n Xb{\n     X\n }" },
+        .{ .before = "\t{}[]", .start = .point(2), .second = 4, .keys = "i<ret>", .want = "\t{\n\t\tX\n\t}[\n\t\tX\n\t]" },
+    }) |case| {
+        var buffer = try Buffer.init(gpa, case.before, null);
+        defer buffer.deinit();
+        var view = try View.init(&buffer, case.start, &keymap.default, &registers, &state);
+        defer view.deinit();
+        if (case.second) |at| try buffer.addSelection(view.selections, .point(at));
+        try press(&view, case.keys);
+        try press(&view, "X<esc>");
+        try expectText(&buffer, case.want);
+        try press(&view, "u");
+        try expectText(&buffer, case.before);
+        try press(&view, "U");
+        try expectText(&buffer, case.want);
+    }
+}
+
+test "pasting a newline between brackets does not expand the pair" {
+    const gpa = std.testing.allocator;
+    var buffer = try Buffer.init(gpa, "  {}", null);
+    defer buffer.deinit();
+    var registers: Registers = .init(gpa);
+    defer registers.deinit();
+    var state: search.Search = .{ .gpa = gpa };
+    defer state.deinit();
+    var view = try View.init(&buffer, .point(3), &keymap.default, &registers, &state);
+    defer view.deinit();
+    try press(&view, "i");
+    try view.pasteText("\n");
+    try press(&view, "X<esc>");
+    try expectText(&buffer, "  {\nX}");
+}
+
 test "View inserts at a blank line's start with I" {
     const gpa = std.testing.allocator;
     var registers: Registers = .init(gpa);
@@ -985,6 +1144,115 @@ test "View types special keys and any character in insert mode" {
     try expectText(&buffer, "3dé\n\tzax");
     try view.handle(.{ .code = .{ .char = 'q' }, .alt = true }, .{});
     try expectText(&buffer, "3dé\n\tzax");
+}
+
+test "View pairs typed brackets in insert mode" {
+    const gpa = std.testing.allocator;
+    var registers: Registers = .init(gpa);
+    defer registers.deinit();
+    var state: search.Search = .{ .gpa = gpa };
+    defer state.deinit();
+    const Case = struct {
+        before: []const u8,
+        cursors: []const usize = &.{0},
+        keys: []const u8,
+        want: []const u8,
+        after: ?Selection = null,
+    };
+    const cases = [_]Case{
+        // Before EOF, whitespace or any closer, each opener pairs.
+        .{ .before = "", .keys = "i(x", .want = "(x)" },
+        .{ .before = " ", .keys = "i[x", .want = "[x] " },
+        .{ .before = "\t", .keys = "i{x", .want = "{x}\t" },
+        .{ .before = "\n", .keys = "i(x", .want = "(x)\n" },
+        .{ .before = ")", .keys = "i(x", .want = "(x))" },
+        .{ .before = "]", .keys = "i[x", .want = "[x]]" },
+        .{ .before = "}", .keys = "i{x", .want = "{x}}" },
+        .{ .before = "]", .keys = "i(x", .want = "(x)]" },
+        .{ .before = "", .keys = "i([{x", .want = "([{x}])" },
+        // Before words and other characters, openers and mismatched closers stay literal.
+        .{ .before = "word", .keys = "i(x", .want = "(xword" },
+        .{ .before = "日", .keys = "i[x", .want = "[x日" },
+        .{ .before = ",", .keys = "i{x", .want = "{x," },
+        .{ .before = "(", .keys = "i[x", .want = "[x(" },
+        .{ .before = "]", .keys = "i)x", .want = ")x]" },
+        // Existing pairs and mismatches under Backspace.
+        .{ .before = "()(]", .cursors = &.{1}, .keys = "i<bs>x", .want = "x(]" },
+        .{ .before = "(]", .cursors = &.{1}, .keys = "i<bs>x", .want = "x]" },
+        .{ .before = "(())", .cursors = &.{2}, .keys = "i<bs>x", .want = "(x)" },
+        // Cursors decide independently.
+        .{ .before = "x y", .cursors = &.{ 0, 1 }, .keys = "i(X", .want = "(Xx(X) y" },
+        .{ .before = "a)", .cursors = &.{ 0, 1 }, .keys = "i)X", .want = ")Xa)X" },
+        .{ .before = "() x (] y", .cursors = &.{ 1, 6 }, .keys = "i<bs>X", .want = "X x X] y" },
+        // Append keeps the cursor inside a pair or after a deleted one.
+        .{ .before = "a", .keys = "a(x", .want = "a(x)\n", .after = .{ .anchor = 0, .head = 3 } },
+        .{ .before = "a", .keys = "a(<bs>x", .want = "ax\n" },
+        .{ .before = "a)b) ", .cursors = &.{ 0, 2 }, .keys = "a)X", .want = "a)Xb)X " },
+    };
+    for (cases) |case| {
+        var buffer = try Buffer.init(gpa, case.before, null);
+        defer buffer.deinit();
+        var view = try View.init(&buffer, .point(case.cursors[0]), &keymap.default, &registers, &state);
+        defer view.deinit();
+        for (case.cursors[1..]) |at| try buffer.addSelection(view.selections, .point(at));
+        try press(&view, case.keys);
+        try press(&view, "<esc>");
+        try expectText(&buffer, case.want);
+        if (case.after) |sel| try expectSelections(&view, &.{sel});
+        try press(&view, "u");
+        try expectText(&buffer, case.before);
+        try press(&view, "U");
+        try expectText(&buffer, case.want);
+    }
+}
+
+test "backspace stays at the cut when another cursor already deleted the closer" {
+    const gpa = std.testing.allocator;
+    var buffer = try Buffer.init(gpa, "x(())az", null);
+    defer buffer.deinit();
+    var registers: Registers = .init(gpa);
+    defer registers.deinit();
+    var state: search.Search = .{ .gpa = gpa };
+    defer state.deinit();
+    var view = try View.init(&buffer, .{ .anchor = 0, .head = 3 }, &keymap.default, &registers, &state);
+    defer view.deinit();
+    try buffer.addSelection(view.selections, .point(5));
+    try press(&view, "a<bs><bs>X<esc>");
+    try expectText(&buffer, "xXz");
+    try press(&view, "u");
+    try expectText(&buffer, "x(())az");
+}
+
+test "View skips an existing closer cleanly and pastes literally" {
+    const gpa = std.testing.allocator;
+    var registers: Registers = .init(gpa);
+    defer registers.deinit();
+    var state: search.Search = .{ .gpa = gpa };
+    defer state.deinit();
+    {
+        var buffer = try Buffer.init(gpa, "()", null);
+        defer buffer.deinit();
+        var view = try View.init(&buffer, .point(1), &keymap.default, &registers, &state);
+        defer view.deinit();
+        try press(&view, "i)");
+        try expectText(&buffer, "()");
+        try std.testing.expect(!buffer.document.dirty);
+        try std.testing.expectEqual(0, buffer.document.version);
+        try std.testing.expectEqual(0, buffer.history.entries.items.len);
+        try press(&view, "x<esc>");
+        try expectText(&buffer, "()x");
+    }
+    {
+        var buffer = try Buffer.init(gpa, ")", null);
+        defer buffer.deinit();
+        var view = try View.init(&buffer, .point(0), &keymap.default, &registers, &state);
+        defer view.deinit();
+        try press(&view, "i");
+        try view.pasteText("([{)");
+        try expectText(&buffer, "([{))");
+        try press(&view, "x<esc>");
+        try expectText(&buffer, "([{)x)");
+    }
 }
 
 test "View goes to the first, nth and last line" {
@@ -1532,6 +1800,8 @@ test "View keeps a chosen register through a count" {
     try expectText(&buffer, "xaaa");
     try std.testing.expectEqual(null, view.register);
     try std.testing.expectEqual(null, view.count);
+    try press(&view, "u2\"a3p");
+    try expectText(&buffer, "xaaaaaaaaaaaaaaaaaaaaaaa");
     // An unbound key still clears a chosen register.
     try press(&view, "\"aQ");
     try std.testing.expectEqual(null, view.register);
@@ -1603,4 +1873,79 @@ test "View keeps a register when a yank fails" {
             try expectRegister(&registers, Registers.default, &.{"def"});
         }
     }.yankTwice, .{});
+}
+
+test "View cursor commands follow the logical goal, preserve selections and share undo" {
+    const gpa = std.testing.allocator;
+    var buffer = try Buffer.init(gpa, "ab\tcd\n日本語x\nhi\n0123456789", null);
+    defer buffer.deinit();
+    var registers: Registers = .init(gpa);
+    defer registers.deinit();
+    var state: search.Search = .{ .gpa = gpa };
+    defer state.deinit();
+    var view = try View.init(&buffer, .{ .anchor = 4, .head = 5 }, &keymap.default, &registers, &state);
+    defer view.deinit();
+
+    // Column 5 past a tab, wide character and short line; new cursors advance
+    // primary, keep goals and stop at the last line.
+    try press(&view, "C");
+    view.count = std.math.maxInt(usize);
+    try press(&view, "C");
+    try expectSelections(&view, &.{
+        .{ .anchor = 4, .head = 5 },
+        .{ .anchor = 12, .head = 15, .goal = .{ .logical = 5 } },
+        .{ .anchor = 19, .head = 20, .goal = .{ .logical = 5 } },
+        .{ .anchor = 25, .head = 26, .goal = .{ .logical = 5 } },
+    });
+    try std.testing.expectEqual(3, view.selectionSet().primary);
+    try press(&view, "C");
+    try std.testing.expectEqual(4, view.selectionSet().items.items.len);
+
+    // `,` keeps the primary; `Alt-C` walks up in select mode; `Alt-,` removes
+    // it while one remains.
+    try press(&view, ",v<A-C>");
+    try std.testing.expectEqual(Mode.select, view.mode);
+    try std.testing.expectEqual(2, view.selectionSet().items.items.len);
+    try std.testing.expectEqual(0, view.selectionSet().primary);
+    try std.testing.expectEqual(Selection{ .anchor = 19, .head = 20, .goal = .{ .logical = 5 } }, view.selectionSet().items.items[0]);
+    try press(&view, "<A-C><A-C><A-C>");
+    try std.testing.expectEqual(4, view.selectionSet().items.items.len);
+    try std.testing.expectEqual(0, view.selectionSet().primary);
+    try std.testing.expectEqual(Selection{ .anchor = 4, .head = 5, .goal = .{ .logical = 5 } }, view.selectionSet().items.items[0]);
+    try press(&view, "<A-,><A-,><A-,><A-,>");
+    try expectSelections(&view, &.{.{ .anchor = 25, .head = 26, .goal = .{ .logical = 5 } }});
+    try std.testing.expectEqual(0, buffer.history.entries.items.len);
+
+    // Independent backward selection on '5'; `Alt-C` adds the line break
+    // above and `C` collides with that range; all three edit and undo together.
+    var edit = try View.init(&buffer, .point(0), &keymap.default, &registers, &state);
+    defer edit.deinit();
+    const kept: Selection = .{ .anchor = 26, .head = 25 };
+    try buffer.addSelection(edit.selections, kept);
+    try press(&edit, "<A-C>");
+    try expectSelections(&edit, &.{
+        .{ .anchor = 0, .head = 1 },
+        .{ .anchor = 19, .head = 20, .goal = .{ .logical = 5 } },
+        kept,
+    });
+    try std.testing.expectEqual(1, edit.selectionSet().primary);
+    try press(&edit, "C");
+    try std.testing.expectEqual(3, edit.selectionSet().items.items.len);
+    try std.testing.expectEqual(1, edit.selectionSet().primary);
+    try std.testing.expectEqual(kept, edit.selectionSet().items.items[2]);
+    try std.testing.expectEqual(0, buffer.history.entries.items.len);
+
+    try press(&edit, "iX<esc>");
+    try expectText(&buffer, "Xab\tcd\n日本語x\nhiX\n01234X56789");
+    try std.testing.expectEqual(1, buffer.history.entries.items.len);
+    try press(&edit, "u");
+    try expectText(&buffer, "ab\tcd\n日本語x\nhi\n0123456789");
+    try expectSelections(&edit, &.{
+        .{ .anchor = 1, .head = 0 },
+        .{ .anchor = 20, .head = 19 },
+        .{ .anchor = 26, .head = 25 },
+    });
+    try std.testing.expectEqual(1, edit.selectionSet().primary);
+    try press(&edit, "U");
+    try expectText(&buffer, "Xab\tcd\n日本語x\nhiX\n01234X56789");
 }

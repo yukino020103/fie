@@ -588,6 +588,27 @@ fn expectFilePreviewText(app: *App, expected: []const u8) !void {
     try std.testing.expectEqualStrings(expected, text);
 }
 
+test "opening a picker consumes the rest of the binding" {
+    const map: fie.keymap.Keymap = .{
+        .normal = &.{.{ .key = .char('t'), .then = .{ .actions = &.{
+            .buffer_picker,
+            .{ .buffer = .{ .edit = .insert("hidden") } },
+        } } }},
+        .insert = &.{},
+        .select = &.{},
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var editor = fie.editor.Editor.init(std.testing.allocator, std.testing.io, tmp.dir, &map);
+    defer editor.deinit();
+    const id = try editor.scratch();
+    var app = try App.init(&editor);
+    defer app.deinit();
+    try press(&app, .char('t'));
+    try std.testing.expect(app.focus == .picker);
+    try std.testing.expectEqual(0, editor.view(id).buffer.document.len());
+}
+
 test "workspace picker streams ignored-safe paths, cancels unchanged and opens or reuses files" {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});

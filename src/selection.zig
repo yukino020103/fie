@@ -370,6 +370,27 @@ fn startsBefore(_: void, a: Selection, b: Selection) bool {
     return x.start < y.start or (x.start == y.start and x.end < y.end);
 }
 
+/// Whether `candidate` overlaps or touches an existing selection the way
+/// `normalize` merges them. `items` must be sorted and non-overlapping.
+fn collides(items: []const Selection, candidate: Selection) bool {
+    const target = candidate.range();
+    var lo: usize = 0;
+    var hi: usize = items.len;
+    while (lo < hi) {
+        const mid = lo + (hi - lo) / 2;
+        if (items[mid].range().start < target.start) lo = mid + 1 else hi = mid;
+    }
+    if (lo < items.len and merges(items[lo].range(), target)) return true;
+    if (lo > 0 and merges(items[lo - 1].range(), target)) return true;
+    return false;
+}
+
+fn merges(a: Range, b: Range) bool {
+    const first, const second = if (a.start <= b.start) .{ a, b } else .{ b, a };
+    return second.start < first.end or
+        (second.start == first.end and (second.start == second.end or first.start == first.end));
+}
+
 fn nextOf(doc: *const Document, offset: ByteOffset) ByteOffset {
     return doc.nextBoundary(offset) catch unreachable;
 }
@@ -525,6 +546,30 @@ pub const Selections = struct {
         self.normalize();
     }
 
+    /// Add up to `count` cursors one line below or above the primary
+    /// selection, as Helix's `C` and `Alt-C`. Each copies the primary's
+    /// logical column and goal and becomes the primary for the next copy, so
+    /// repeated commands keep advancing. Stops at the first and last lines
+    /// and when a destination would meet an existing selection. Keeps the
+    /// existing selections. On allocation failure, discard the unsorted
+    /// additions before returning to the caller.
+    pub fn addCursors(self: *Selections, gpa: Allocator, doc: *const Document, tab_width: u8, direction: layout.Direction, count: usize) Allocator.Error!void {
+        const original_len = self.items.items.len;
+        errdefer self.items.shrinkRetainingCapacity(original_len);
+        var source = self.items.items[self.primary];
+        const row = (doc.offsetToPoint(source.cursor(doc)) catch unreachable).row;
+        const available = if (direction == .up) row else doc.lineCount() - 1 - row;
+        for (0..@min(count, available)) |_| {
+            const moved = source.moveVertically(doc, tab_width, direction, 1, false).minWidth1(doc);
+            if (collides(self.items.items[0..original_len], moved) or merges(source.range(), moved.range())) break;
+            try self.items.append(gpa, moved);
+            source = moved;
+        }
+        if (self.items.items.len == original_len) return;
+        self.primary = self.items.items.len - 1;
+        self.sortByStart();
+    }
+
     /// Merge runs of selections that overlap or touch. `items` must be sorted
     /// by start.
     fn normalize(self: *Selections) void {
@@ -541,9 +586,7 @@ pub const Selections = struct {
             var next = first + 1;
             while (next < items.len) : (next += 1) {
                 const r = items[next].range();
-                const merges = r.start < end or
-                    (r.start == end and (r.start == r.end or start == end));
-                if (!merges) break;
+                if (!merges(.{ .start = start, .end = end }, r)) break;
                 end = @max(end, r.end);
             }
 
@@ -1195,4 +1238,25 @@ test "Selections go to a line's start by number, or to the last line" {
     defer empty.deinit();
     try expectMove(&empty, .point(0), .last_line, false, .point(0));
     try expectMove(&empty, .point(0), .{ .line_number = 2 }, false, .point(0));
+}
+
+test "adding cursors restores the selection set when allocation fails" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, struct {
+        fn addCursors(gpa: Allocator) !void {
+            var doc = try Document.init("a\nb\nc\nd\ne\nf\ng\nh\ni\nj\nk", gpa);
+            defer doc.deinit();
+            var selections = try Selections.init(gpa, &doc, .{ .anchor = 0, .head = 1 });
+            defer selections.deinit(gpa);
+            const kept: Selection = .{ .anchor = 20, .head = 21 };
+            try selections.add(gpa, &doc, kept);
+            selections.primary = 0;
+            selections.addCursors(gpa, &doc, headless.tab_width, .down, 20) catch |err| {
+                try expectSelections(selections, &.{ .{ .anchor = 0, .head = 1 }, kept }, 0);
+                return err;
+            };
+            try std.testing.expectEqual(@as(usize, 11), selections.items.items.len);
+            try std.testing.expectEqual(@as(usize, 9), selections.primary);
+            try std.testing.expectEqual(kept, selections.items.items[10]);
+        }
+    }.addCursors, .{});
 }

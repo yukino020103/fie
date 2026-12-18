@@ -63,7 +63,13 @@ pub const BufferAction = union(enum) {
     erase: transform.Erase,
     undo,
     redo,
+    /// Add `count` cursors a line below or above the primary selection,
+    /// copying its logical column and goal.
+    add_cursor: @import("layout.zig").Direction,
 };
+
+/// Kinds of indented line break `ViewAction.newline` inserts.
+pub const Newline = enum { split, above, below };
 
 pub const ViewAction = union(enum) {
     half_page: @import("layout.zig").Direction,
@@ -82,4 +88,8 @@ pub const ViewAction = union(enum) {
     /// A non-empty last selection that ends the text first gets a line break
     /// after it to take in.
     append,
+    /// Insert an indented line break: `split` at each block cursor,
+    /// `above` before each selection's first line, or `below` after the
+    /// line of each selection's last touched character.
+    newline: Newline,
 };

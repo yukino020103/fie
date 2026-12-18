@@ -56,23 +56,7 @@ pub const Viewport = struct {
         const after = self.primaryCursor(view);
         if (before == after) return;
         const row = self.screenRow(before) orelse return self.revealPosition(after);
-        var index = row.index;
-        if (direction == .down) {
-            // Each remaining logical line supplies at least one visual row.
-            // Only count wraps when EOF could pass the bottom margin.
-            const doc = &self.buffer.document;
-            const bottom = self.bottomRow();
-            const needed = bottom -| index;
-            if (needed > 0) {
-                var rows = layout.Rows.init(doc, after, self.options());
-                if (doc.lineCount() - rows.line <= needed) {
-                    _ = rows.next(); // The cursor's own row.
-                    var below: usize = 0;
-                    while (below < needed and rows.next() != null) below += 1;
-                    index = bottom - below;
-                }
-            }
-        }
+        const index = if (direction == .down) self.boundedIndex(after, row.index) else row.index;
         self.placeAt(after, index);
     }
 
@@ -81,11 +65,13 @@ pub const Viewport = struct {
     pub fn alignCursor(self: *Viewport, view: *const View, alignment: Alignment) error{LayoutUnavailable}!void {
         if (self.width == 0 or self.height == 0) return error.LayoutUnavailable;
         const bottom = self.bottomRow();
-        self.placeAt(self.primaryCursor(view), switch (alignment) {
+        const cursor = self.primaryCursor(view);
+        const index = switch (alignment) {
             .center => (self.height - 1) / 2,
             .top => self.height - 1 - bottom,
             .bottom => bottom,
-        });
+        };
+        self.placeAt(cursor, self.boundedIndex(cursor, index));
     }
 
     const ScreenRow = struct { index: usize, at_start: bool };
@@ -117,6 +103,22 @@ pub const Viewport = struct {
 
     fn bottomRow(self: *const Viewport) usize {
         return self.height - 1 - @min(self.scrolloff, (self.height - 1) / 2);
+    }
+
+    /// Don't scroll the final visual row above the bottom margin. Each
+    /// remaining logical line supplies at least one row, so only count
+    /// wraps when the cursor is close enough to EOF.
+    fn boundedIndex(self: *const Viewport, cursor: usize, index: usize) usize {
+        const bottom = self.bottomRow();
+        if (index >= bottom) return index;
+        const needed = bottom - index;
+        const doc = &self.buffer.document;
+        var rows = layout.Rows.init(doc, cursor, self.options());
+        if (doc.lineCount() - rows.line > needed) return index;
+        _ = rows.next(); // The cursor's own row.
+        var below: usize = 0;
+        while (below < needed and rows.next() != null) below += 1;
+        return bottom - below;
     }
 
     /// Reveal a code-point boundary without changing the view's selections.
@@ -217,6 +219,16 @@ test "half pages keep the primary screen row, move all cursors and clamp saturat
     try std.testing.expectEqual(0, buf.history.entries.items.len);
 }
 
+fn expectAlignment(vp: *Viewport, view: *View, key: u21, rows: []const usize) !void {
+    const cursor = vp.primaryCursor(view);
+    try view.handle(.char('z'), .{ .viewport = vp });
+    try view.handle(.char(key), .{ .viewport = vp });
+    try expectRows(vp, rows);
+    vp.revealCursor(view);
+    try expectRows(vp, rows);
+    try std.testing.expectEqual(cursor, vp.primaryCursor(view));
+}
+
 test "zz, zt and zb align the primary cursor's row within the margins without moving cursors" {
     const gpa = std.testing.allocator;
     var buf = try Buffer.init(gpa, "0\n1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12\n13\n14\n15\n16\n17\n18\n19", null);
@@ -234,30 +246,24 @@ test "zz, zt and zb align the primary cursor's row within the margins without mo
     defer vp.deinit();
     vp.scrolloff = 1;
     const context: @import("action.zig").Context = .{ .viewport = &vp };
-    const Case = struct { key: u21, rows: []const usize };
-    for ([_]Case{
-        .{ .key = 'z', .rows = &.{ 16, 18, 20, 23, 26 } },
-        .{ .key = 't', .rows = &.{ 18, 20, 23, 26, 29 } },
-        .{ .key = 'b', .rows = &.{ 14, 16, 18, 20, 23 } },
-    }) |case| {
-        try view.handle(.char('z'), context);
-        try view.handle(.char(case.key), context);
-        try expectRows(&vp, case.rows);
-        // The redraw's reveal keeps the alignment.
-        vp.revealCursor(&view);
-        try expectRows(&vp, case.rows);
-    }
+    try expectAlignment(&vp, &view, 'z', &.{ 16, 18, 20, 23, 26 });
+    try expectAlignment(&vp, &view, 't', &.{ 18, 20, 23, 26, 29 });
+    try expectAlignment(&vp, &view, 'b', &.{ 14, 16, 18, 20, 23 });
     try std.testing.expectEqualSlices(@import("selection.zig").Selection, before, view.selectionSet().items.items);
 
-    // Near BOF the first line clamps the top; near EOF space shows below it.
+    // Near BOF the first row clamps the top; near EOF blank rows stop at the margin.
     buf.select(view.selections, .{ .move = .{ .motion = .{ .line_number = 2 }, .extend = false } }, 8);
-    try view.handle(.char('z'), context);
-    try view.handle(.char('b'), context);
-    try expectRows(&vp, &.{ 0, 2, 4, 6, 8 });
+    try expectAlignment(&vp, &view, 'b', &.{ 0, 2, 4, 6, 8 });
     buf.select(view.selections, .{ .move = .{ .motion = .last_line, .extend = false } }, 8);
-    try view.handle(.char('z'), context);
-    try view.handle(.char('t'), context);
-    try expectRows(&vp, &.{ 44, 47 });
+    for ("ztb") |key| try expectAlignment(&vp, &view, key, &.{ 38, 41, 44, 47 });
+
+    // A few rows below the cursor in a tall viewport: zt and zz stop with
+    // one scroll margin of blank rows; zb keeps the cursor at the bottom row.
+    vp.height = 11;
+    vp.scrolloff = 2;
+    buf.select(view.selections, .{ .move = .{ .motion = .{ .line_number = 18 }, .extend = false } }, 8);
+    for ("zt") |key| try expectAlignment(&vp, &view, key, &.{ 23, 26, 29, 32, 35, 38, 41, 44, 47 });
+    try expectAlignment(&vp, &view, 'b', &.{ 18, 20, 23, 26, 29, 32, 35, 38, 41, 44, 47 });
 
     vp.height = 0;
     try view.handle(.char('z'), context);
@@ -278,16 +284,15 @@ test "zz, zt and zb align a wrapped line by the cursor's visual row" {
     var vp = try Viewport.init(&buf, 8, 3);
     defer vp.deinit();
     vp.scrolloff = 0;
-    const context: @import("action.zig").Context = .{ .viewport = &vp };
-    for ([_]struct { key: u21, rows: []const usize }{
-        .{ .key = 'z', .rows = &.{ 8, 12, 16 } },
-        .{ .key = 't', .rows = &.{ 12, 16, 20 } },
-        .{ .key = 'b', .rows = &.{ 0, 8, 12 } },
-    }) |case| {
-        try view.handle(.char('z'), context);
-        try view.handle(.char(case.key), context);
-        try expectRows(&vp, case.rows);
-    }
+    try expectAlignment(&vp, &view, 'z', &.{ 8, 12, 16 });
+    try expectAlignment(&vp, &view, 't', &.{ 12, 16, 20 });
+    try expectAlignment(&vp, &view, 'b', &.{ 0, 8, 12 });
+
+    // With scrolloff zero near EOF, the wrapped line's final rows leave no
+    // blank rows below the text.
+    buf.select(view.selections, .{ .move = .{ .motion = .line_break, .extend = false } }, 8);
+    for ("zt") |key| try expectAlignment(&vp, &view, key, &.{ 16, 20, 21 });
+    try expectAlignment(&vp, &view, 'b', &.{ 12, 16, 20 });
 }
 
 test "half pages extend by wrapped rows, including a one-row viewport" {

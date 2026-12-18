@@ -94,6 +94,10 @@ fn enter(comptime mode: Mode) Action {
     return .{ .view = .{ .enter_mode = mode } };
 }
 
+fn newline(comptime kind: action.Newline) Action {
+    return .{ .view = .{ .newline = kind } };
+}
+
 fn edit(comptime text_transform: TextTransform) Action {
     return .{ .buffer = .{ .edit = text_transform } };
 }
@@ -159,8 +163,8 @@ fn inserts(comptime extend: bool) []const Binding {
         bind(.char('a'), &.{ enter(.insert), .{ .view = .append } }),
         bind(.char('I'), &.{ moving(.first_non_blank_or_line_start, extend), enter(.insert) }),
         bind(.char('A'), &.{ moving(.line_break, extend), enter(.insert) }),
-        bind(.char('o'), &.{ enter(.insert), edit(.{ .address = .next_line, .text = .{ .one = "\n" }, .placement = .select_inserted }) }),
-        bind(.char('O'), &.{ enter(.insert), edit(.{ .address = .line_start, .text = .{ .one = "\n" }, .placement = .select_inserted }) }),
+        bind(.char('o'), &.{ enter(.insert), newline(.below) }),
+        bind(.char('O'), &.{ enter(.insert), newline(.above) }),
     };
 }
 
@@ -188,6 +192,12 @@ const shared: []const Binding = &.{
     bind(.char(';'), select(.collapse)),
     bind(.altChar(';'), select(.flip)),
     bind(.char('%'), select(.select_all)),
+    // Multiple cursors: `C` and `Alt-C` add one below or above the primary,
+    // `,` keeps only the primary and `Alt-,` removes it.
+    bind(.char('C'), &.{.{ .buffer = .{ .add_cursor = .down } }}),
+    bind(.altChar('C'), &.{.{ .buffer = .{ .add_cursor = .up } }}),
+    bind(.char(','), select(.keep_primary)),
+    bind(.altChar(','), select(.remove_primary)),
 };
 
 // Default bindings, not terminal-level aliases. A different map may bind
@@ -216,7 +226,7 @@ const insert_line_keys = blk: {
     var bindings: [line_keys.len]Binding = undefined;
     for (line_keys, 0..) |binding, i| {
         bindings[i] = bind(binding[0], switch (binding[1]) {
-            .submit => &.{edit(.typeAtCursor("\n"))},
+            .submit => &.{newline(.split)},
             .cancel => &.{enter(.normal)},
             .backspace => &.{edit(.backspace)},
             .left => move(.{ .left = 1 }, false),

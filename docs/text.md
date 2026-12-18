@@ -30,8 +30,8 @@ The implementation and tests live together in [src/rope.zig](../src/rope.zig).
 The [build file](../build.zig) wires up tests and a
 [node allocation benchmark](../src/bench/node_alloc.zig). The benchmark compares
 pooled and direct node allocation; it does not measure editing speed. The
-build also compiles the vendored Tree-sitter Zig grammar into the library
-and exposes its highlight query as the `zig_highlights` import.
+build also compiles the [Tree-sitter grammars](syntax.md#languages) into
+the library.
 
 ## Document
 
@@ -67,6 +67,8 @@ The implementation and tests live together in
   whitespace (space, tab, CR, VT, FF), word (ASCII letters, digits and `_`,
   and for now every code point outside ASCII), punctuation (the rest of
   printable ASCII), and other (the remaining ASCII control characters).
+  Revisit Unicode classes with concrete non-ASCII punctuation and
+  whitespace cases that should split words in both motions and deletion.
 - **Line breaks are LF; `\r` is an ordinary character.** A file's line
   endings are converted when a `Buffer` opens and saves it (see
   [File handling](buffers.md#file-handling)). The TUI converts
@@ -184,9 +186,10 @@ The implementation and tests live together in
   The text is `one` for every selection, or `each`, one value per
   selection in order, where selections past the last value get the last.
   `delete` is the selection with no text, `delete_backward` the character
-  before with no text, `insert(text)` the start with `text`, `backspace`
-  the character before the cursor with no text, and `typeAtCursor(text)`
-  the cursor with `text`. Text that isn't valid UTF-8 fails with
+  before with no text, `insert(text)` the start with `text`, and
+  `typeAtCursor(text)` the cursor with literal `text`. Typed brackets
+  and `backspace` use the [insert-mode pairing rules](usage.md#modes-and-movement)
+  at each cursor. Text that isn't valid UTF-8 fails with
   `InvalidUtf8`, and `each` with no values fails with `EmptyText`, both
   before any edit; an empty range with no text changes nothing.
 - **Edits go back to front.** An edit only shifts text after it, so each
@@ -209,7 +212,8 @@ The implementation and tests live together in
 - **Or each selection selects its new text,** pointing the way it pointed,
   with the `select_inserted` placement. Other selections' new text at the
   same offset, as at the start of a shared line, comes before it in the
-  order of the selections.
+  order of the selections. `select_last` selects only the last character
+  of that text, such as the newline after the indentation for `o` or `O`.
 - **Selections are then sorted, widened and merged** as `Selections`
   requires: neighbouring cursors that delete each other's characters
   merge. Placing them takes time linear in selections and edits.

@@ -34,6 +34,12 @@ See the [keymap](../src/keymap.zig) for all default bindings.
 - **`j` and `k` move by document line; `Alt-j` and `Alt-k` by visual row.**
   Both take counts in normal and select modes and extend in select mode.
   Down and Up move by visual row in all three modes.
+- **Multiple cursors:** in normal or select mode, `C` adds a cursor on
+  the line below the primary and `Alt-C` adds one above. The new cursor
+  becomes primary and keeps the desired display column across short
+  lines. A count repeats the addition until a boundary or collision.
+  `,` keeps just the primary; `Alt-,` removes it if another remains.
+  Cursor changes alone don't enter undo history.
 - **`Ctrl-u` and `Ctrl-d` scroll up and down half a page** in normal and
   select modes. They move each cursor by half the text height in visual
   rows, rounded down but at least one. Counts multiply that distance.
@@ -43,13 +49,13 @@ See the [keymap](../src/keymap.zig) for all default bindings.
   back to the start.
 - **`zz`, `zt` and `zb` scroll the primary cursor's row to the center, top
   or bottom** of the viewport in normal and select modes, without moving
-  any cursor. The top and bottom keep the scroll margin, and the view cannot
-  scroll above the first line. Counts are ignored. These commands require a
-  nonempty viewport.
-- **Insert mode types at each block cursor,** as Helix does; Backspace
-  deletes the character before it, and the arrows move it. `Ctrl-n` and
-  `Ctrl-p` move down and up one visual row, just like Down and Up, including
-  within a wrapped line. `Ctrl-f` and `Ctrl-b` move by character. The keys into
+  any cursor. They keep the [scroll margin](display.md#viewport) and
+  stop at the first line or when the last line reaches the bottom margin.
+  Counts are ignored. These commands require a nonempty viewport.
+- **Insert mode types at each block cursor,** as Helix does. The arrows
+  move the cursor. `Ctrl-n` and `Ctrl-p` move down and up one visual row,
+  just like Down and Up, including within a wrapped line. `Ctrl-f` and
+  `Ctrl-b` move by character. The keys into
   insert mode place the cursors first: `i` turns each selection backward,
   so its cursor is on its first character; `I` puts a cursor on its line's
   first non-blank character, or its start on a blank line; `A` on its
@@ -57,6 +63,21 @@ See the [keymap](../src/keymap.zig) for all default bindings.
   line break, with one line per selection and a line break first after a
   last line without one; `c` deletes the selection. In select mode, `I`
   and `A` extend instead.
+- **New lines inherit indentation.** Enter copies the spaces and tabs at
+  the start of the line up to the cursor. If you split the indentation
+  itself, the rest moves with the text. `o` copies the indentation of
+  the last line in each selection and `O` that of the first. The cursor
+  lands after the copied whitespace. Tab still inserts a literal tab.
+- **Brackets pair in insert mode.** Typing `(`, `[` or `{` before
+  whitespace, `)`, `]`, `}` or the end of the file inserts both brackets
+  and puts the cursor between them. Elsewhere it inserts just the opener.
+  Typing a closing bracket already under the cursor steps over it.
+  Between adjacent matching brackets, Backspace deletes both and Enter
+  opens a line between them, even for pairs already in the file. The
+  closing bracket keeps the line's indentation. The new line gets one
+  extra tab if that indentation contains a tab, otherwise four extra
+  spaces. Each cursor acts independently. Prompts and pasted text stay
+  literal.
 - **`a` types after each selection's text.** It points each selection
   forward and takes in the character after it, so typed text goes inside
   the selection; leaving insert mode gives that character back. A
@@ -71,8 +92,10 @@ See the [keymap](../src/keymap.zig) for all default bindings.
   Alt is typed. Any other unbound key cancels a count, prefix or register
   and does nothing else.
 - **`"` chooses a register for the next key.** The character typed after
-  `"` names the register the next key's actions use, `"` by default; a
-  count typed before `"` carries over. Any other key cancels both.
+  `"` names the register the next key's actions use, `"` by default.
+  Digits on either side form one count: `3"ap` and `"a3p` paste three
+  times, `2"a3p` pastes 23 times. A non-character register name cancels
+  both the count and the register.
 - A bracketed terminal paste is literal text, not keystrokes. It inserts
   at each cursor in insert mode, goes after each selection in normal mode,
   and replaces selections in select mode. It leaves registers alone.
@@ -96,7 +119,7 @@ input. Pasting inserts at the cursor without running commands.
 | `Alt-b`, `Alt-f` | Move back or forward one word |
 | `Ctrl-w`, `Alt-d` | Delete back or forward one word |
 | `Ctrl-u` | Delete back to the start |
-| `Backspace` | Delete the preceding character |
+| `Backspace` | Delete the preceding character, or both brackets of an empty pair in insert mode |
 | `Esc`, `Ctrl-[` | Cancel the prompt or leave insert or select mode |
 
 Word commands skip adjacent whitespace, then take one run of the same

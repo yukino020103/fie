@@ -24,6 +24,7 @@ const file = @import("file.zig");
 const diff = @import("diff.zig");
 const Rope = @import("rope.zig").Rope;
 const width = @import("width.zig");
+const layout = @import("layout.zig");
 
 /// The most line changes `reload` replaces separately; above it, one span
 /// from the first to the last change is replaced.
@@ -583,6 +584,14 @@ pub const Buffer = struct {
     /// `Selections.add` does.
     pub fn addSelection(self: *Buffer, id: SelectionSetId, sel: Selection) Allocator.Error!void {
         try self.selection_sets.getPtr(id).?.selections.add(self.gpa, &self.document, sel);
+    }
+
+    /// Add up to `count` cursors one line below or above the primary
+    /// selection in set `id`, as Helix's `C` and `Alt-C`; see
+    /// `Selections.addCursors`. Text, history and other sets stay as they are.
+    pub fn addCursors(self: *Buffer, id: SelectionSetId, direction: layout.Direction, count: usize) Allocator.Error!void {
+        const selections = &self.selection_sets.getPtr(id).?.selections;
+        try selections.addCursors(self.gpa, &self.document, self.tab_width, direction, count);
     }
 
     /// Edits at `id` from now on join one undo step, until `endStep`: each

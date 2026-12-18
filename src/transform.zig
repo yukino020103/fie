@@ -28,6 +28,10 @@ pub const SelectionTransform = union(enum) {
     flip,
     /// One selection over the whole text.
     select_all,
+    /// Keep only the primary selection.
+    keep_primary,
+    /// Remove the primary selection while another remains.
+    remove_primary,
     /// Each selection points backward, so its block cursor is on its first
     /// character, where `i` types.
     face_backward,
@@ -58,6 +62,19 @@ pub const SelectionTransform = union(enum) {
                 items[0] = .{ .anchor = 0, .head = doc.len() };
                 selections.items.shrinkRetainingCapacity(1);
                 selections.primary = 0;
+            },
+            .keep_primary => {
+                items[0] = items[selections.primary];
+                selections.items.shrinkRetainingCapacity(1);
+                selections.primary = 0;
+                return;
+            },
+            .remove_primary => {
+                if (items.len > 1) {
+                    _ = selections.items.orderedRemove(selections.primary);
+                    if (selections.primary >= selections.items.items.len) selections.primary = selections.items.items.len - 1;
+                }
+                return;
             },
             // These keep every start; `append` can make neighbours overlap,
             // and they merge.
@@ -129,6 +146,11 @@ pub const TextTransform = struct {
     address: Address,
     text: Text,
     placement: Placement = .keep,
+    /// How the replacement text is typed. `bracket` pairs brackets at block
+    /// cursors: openers may insert a matching closer and closers may step
+    /// over one. `newline` steers a split between an adjacent pair to the
+    /// second line break of an expansion. `literal` types the text as it is.
+    typing: enum { literal, bracket, newline } = .literal,
 
     /// The text each selection's address gets: valid UTF-8, where empty
     /// deletes.
@@ -244,6 +266,11 @@ pub const TextTransform = struct {
         /// pointed. Other selections' edits lie at or before that text and
         /// shift it.
         select_inserted,
+        /// Each selection becomes the last Unicode scalar of its new text,
+        /// pointing the way it pointed, or a point at the insertion when
+        /// that text is empty. Other selections' edits lie at or before
+        /// that scalar and shift it.
+        select_last,
     };
 
     /// Delete every selection's text.
@@ -251,8 +278,8 @@ pub const TextTransform = struct {
     /// Delete the character before every selection's start.
     pub const delete_backward: TextTransform = .{ .address = .character_before, .text = .{ .one = "" } };
     /// Delete the character before every block cursor, as backspace does in
-    /// insert mode.
-    pub const backspace: TextTransform = .{ .address = .character_before_cursor, .text = .{ .one = "" } };
+    /// insert mode. Between matching brackets it deletes both.
+    pub const backspace: TextTransform = .{ .address = .character_before_cursor, .text = .{ .one = "" }, .typing = .bracket };
 
     /// Type `text` before every selection.
     pub fn insert(text: []const u8) TextTransform {
@@ -262,6 +289,14 @@ pub const TextTransform = struct {
     /// Type `text` at every block cursor, as insert mode does.
     pub fn typeAtCursor(text: []const u8) TextTransform {
         return .{ .address = .cursor, .text = .{ .one = text } };
+    }
+
+    /// Type bracket `c` at every block cursor: an opener pairs before the
+    /// end of the text, whitespace or a closing bracket, and a closer steps
+    /// over itself under the cursor. Null for other characters.
+    pub fn typeBracket(c: u21) ?TextTransform {
+        const candidate = bracketText(c) orelse return null;
+        return .{ .address = .cursor, .text = .{ .one = candidate }, .typing = .bracket };
     }
 
     /// The most bytes applying to `count` selections can add, or null when
@@ -316,7 +351,14 @@ pub const TextTransform = struct {
         while (next > 0) {
             const index = next - 1;
             const own = items[index];
-            const range = self.address.of(doc, own, limit);
+            var range = self.address.of(doc, own, limit);
+            var text = self.text.at(index);
+            const target: ?ByteOffset = switch (self.typing) {
+                .literal => null,
+                .bracket => pairAt(doc, &range, &text, limit),
+                // A split starts with LF. A second LF follows the inner indent.
+                .newline => if (std.mem.indexOfScalarPos(u8, text, 1, '\n')) |at| range.start + at else null,
+            };
             std.debug.assert(range.end <= limit);
             limit = range.start;
             if (run) |r| if (range.start != r.at or range.end != r.at) {
@@ -324,7 +366,6 @@ pub const TextTransform = struct {
                 run = null;
             };
 
-            const text = self.text.at(index);
             const broken = line_break.before(doc, items, index, range);
             var joined: ?[]u8 = null;
             defer if (joined) |bytes| gpa.free(bytes);
@@ -337,10 +378,13 @@ pub const TextTransform = struct {
             } else text;
 
             const made = tx.changes.items.len;
-            tx.replace(gpa, doc, range, inserted) catch |err| switch (err) {
-                error.InvalidUtf8, error.InvalidRange => unreachable,
-                else => |e| return e,
-            };
+            const skipping = target != null and range.start == range.end and inserted.len == 0;
+            if (!skipping) {
+                tx.replace(gpa, doc, range, inserted) catch |err| switch (err) {
+                    error.InvalidUtf8, error.InvalidRange => unreachable,
+                    else => |e| return e,
+                };
+            }
             const placed = switch (self.placement) {
                 .keep => placed: {
                     // Of the edits made before, the ones that start in the
@@ -353,6 +397,27 @@ pub const TextTransform = struct {
                         .anchor = keep(placed.anchor, range, inserted.len),
                         .head = keep(placed.head, range, inserted.len),
                     };
+                    if (target) |at| {
+                        // A skip may land on the next append selection's
+                        // anchor. Give that character to this cursor without
+                        // merging away the other, still distinct, cursor.
+                        if (skipping and next < items.len) {
+                            const right = &items[next];
+                            if (right.anchor +% shift == at and right.head +% shift > at) {
+                                const end = doc.nextBoundary(at) catch unreachable;
+                                if (right.head +% shift > end) right.anchor = end -% shift;
+                            }
+                        }
+                        // Keep a backward selection's far end or an append
+                        // selection's start. Only a point can sit at EOF.
+                        if (own.head < own.anchor and placed.anchor > at) {
+                            placed.head = at;
+                        } else if (placed.anchor < range.start and at < doc.len()) {
+                            placed.head = doc.nextBoundary(at) catch unreachable;
+                        } else {
+                            placed = .point(at);
+                        }
+                    }
                     // Outside a run, a placed selection starts at or after
                     // where every later edit ends: `range.start`, or for an
                     // address inside the selection, the selection's start.
@@ -364,10 +429,13 @@ pub const TextTransform = struct {
                     break :placed placed;
                 },
                 .select_inserted => insertedSelection(own, range.start + @intFromBool(broken), text.len),
+                .select_last => lastScalarSelection(own, doc, range.start + @intFromBool(broken), text.len),
             };
             const before_edit = shift;
             for (tx.changes.items[made..]) |change| shift +%= change.new_end -% change.old_end;
-            if (range.start == range.end) {
+            // Bracket keys and newline splits steer their cursors, so they
+            // never join a run of insertions at a shared line boundary.
+            if (self.typing == .literal and range.start == range.end) {
                 if (run == null) run = .{ .at = range.start, .high = index, .shift = before_edit };
                 if (broken) run.?.broken = index;
                 items[index] = placed;
@@ -388,7 +456,7 @@ pub const TextTransform = struct {
         for (items[low .. run.high + 1], low..) |*sel, index| {
             const moved: Selection = switch (self.placement) {
                 .keep => sel.map(insertion(run.at, before)),
-                .select_inserted => .{ .anchor = sel.anchor + before, .head = sel.head + before },
+                .select_inserted, .select_last => .{ .anchor = sel.anchor + before, .head = sel.head + before },
             };
             sel.* = .{ .anchor = moved.anchor -% shift, .head = moved.head -% shift };
             before += self.text.at(index).len + @intFromBool(run.broken == index);
@@ -411,6 +479,51 @@ pub const TextTransform = struct {
         };
     }
 };
+
+fn bracketText(c: u21) ?[]const u8 {
+    return switch (c) {
+        '(' => "()",
+        '[' => "[]",
+        '{' => "{}",
+        ')' => ")",
+        ']' => "]",
+        '}' => "}",
+        else => null,
+    };
+}
+
+/// Whether the bytes immediately before and at `at` are a matching pair,
+/// `(` with `)`, `[` with `]`, or `{` with `}`. Reads ASCII bytes only, so
+/// it is safe at the start and end of the text and inside UTF-8 sequences.
+pub fn betweenPair(doc: *const Document, at: usize) bool {
+    if (at == 0 or at >= doc.len()) return false;
+    const brackets = bracketText(doc.rope.byteAt(at - 1)) orelse return false;
+    return brackets.len == 2 and doc.rope.byteAt(at) == brackets[1];
+}
+
+/// Resolve a bracket key against the untouched text before `limit`. Return
+/// a cursor position only when ordinary typing placement would be wrong.
+fn pairAt(doc: *const Document, range: *Range, text: *[]const u8, limit: ByteOffset) ?ByteOffset {
+    const at = range.end;
+    if (text.*.len == 0) {
+        // Backspace. A cursor just to the right may already have removed
+        // our block character. Never take its replacement for a closer.
+        if (at == limit) return range.start;
+        if (!betweenPair(doc, at)) return null;
+        range.end += 1;
+        return range.start;
+    }
+    if (text.*.len == 1) {
+        if (at == doc.len() or doc.rope.byteAt(at) != text.*[0]) return null;
+        text.* = "";
+        return at + 1;
+    }
+    if (at == doc.len()) return at + 1;
+    const next = doc.rope.byteAt(at);
+    if (std.ascii.isWhitespace(next) or next == ')' or next == ']' or next == '}') return at + 1;
+    text.* = text.*[0..1];
+    return null;
+}
 
 /// Inserting `len` bytes at `at`, for mapping, which reads only a change's
 /// offsets.
@@ -475,6 +588,15 @@ fn keep(offset: ByteOffset, range: Range, len: usize) ByteOffset {
 fn insertedSelection(own: Selection, start: ByteOffset, len: usize) Selection {
     if (own.head < own.anchor) return .{ .anchor = start + len, .head = start };
     return .{ .anchor = start, .head = start + len };
+}
+
+/// The last Unicode scalar of the `len` bytes at `start`, pointing the way
+/// `own` pointed; a point at `start` when there are none.
+fn lastScalarSelection(own: Selection, doc: *const Document, start: ByteOffset, len: usize) Selection {
+    if (len == 0) return .point(start);
+    const end = start + len;
+    const last = doc.previousBoundary(end) catch unreachable;
+    return insertedSelection(own, last, end - last);
 }
 
 /// The offset of the selection's last character, or of its start when it
@@ -838,12 +960,13 @@ fn applyReference(self: TextTransform, gpa: Allocator, doc: *Document, selection
                 break :placed placed;
             },
             .select_inserted => insertedSelection(own, range.start + @intFromBool(broken), text.len),
+            .select_last => lastScalarSelection(own, doc, range.start + @intFromBool(broken), text.len),
         };
         for (items[next..]) |*sel| {
             for (tx.changes.items[made..]) |change| sel.* = switch (self.placement) {
                 .keep => sel.map(change),
                 // New text lies at or after every later edit's end.
-                .select_inserted => sel: {
+                .select_inserted, .select_last => sel: {
                     std.debug.assert(@min(sel.anchor, sel.head) >= change.old_end);
                     break :sel .{
                         .anchor = sel.anchor - change.old_end + change.new_end,
@@ -1122,4 +1245,36 @@ test "selecting everything leaves one selection" {
     defer at_end.deinit(gpa);
     (SelectionTransform{ .select_all = {} }).apply(&empty, headless, &at_end);
     try expectSelections(at_end, &.{.point(0)}, 0);
+}
+
+test "select_last selects the last scalar of inserted text" {
+    const gpa = std.testing.allocator;
+    var doc = try Document.init("aé😀b", gpa);
+    defer doc.deinit();
+    var own = try Selections.init(gpa, &doc, .{ .anchor = 7, .head = 1 });
+    defer own.deinit(gpa);
+    var tx: Transaction = .{};
+    defer tx.deinit(gpa);
+    const change: TextTransform = .{ .address = .selection, .text = .{ .one = "x😀" }, .placement = .select_last };
+    try change.apply(gpa, &doc, &own, &tx);
+    try expectText(&doc, "ax😀b");
+    try expectSelections(own, &.{.{ .anchor = 6, .head = 2 }}, 0);
+}
+
+test "backspace at adjacent cursors does not double-delete a pair" {
+    const gpa = std.testing.allocator;
+    var doc = try Document.init("())", gpa);
+    defer doc.deinit();
+    // Cursors on the two closing brackets; the right one deletes the first
+    // ')'. The left one's closer was already deleted, so it must delete only
+    // the '(' it sees before itself.
+    var sels = try Selections.init(gpa, &doc, .{ .anchor = 1, .head = 2 });
+    defer sels.deinit(gpa);
+    try sels.add(gpa, &doc, .{ .anchor = 2, .head = 3 });
+    var tx: Transaction = .{};
+    defer tx.deinit(gpa);
+    try TextTransform.backspace.apply(gpa, &doc, &sels, &tx);
+    try expectText(&doc, ")");
+    try std.testing.expectEqual(2, tx.changes.items.len);
+    try expectSelections(sels, &.{.{ .anchor = 0, .head = 1 }}, 0);
 }

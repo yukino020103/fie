@@ -52,6 +52,10 @@ The implementation and tests live together in
   it opens the file in its language, as a missing file opens empty, and
   makes a view with a cursor at its start. Either way that view is focused.
   When opening fails, nothing is opened.
+- **One editor-managed view per buffer.** Reopening a buffer, including
+  from a picker, focuses that view rather than cloning it. Browsing never
+  changes the alternate. Standalone views and agent selection sets don't
+  participate in focus or keep an editor buffer open.
 - **Keys go to the focused view;** with no view, they do nothing. `save`
   saves a view's file.
 - **A buffer goes with its last view.** `close` removes a view, and its
@@ -76,7 +80,9 @@ the keys are in [src/keymap.zig](../src/keymap.zig) and actions in
   resolves a binding once and runs the actions in order until one fails.
   Earlier actions stand. Each action targets the view focused at that
   step; a visual motion gets that view's current geometry from the
-  frontend. A standalone view cannot execute editor actions.
+  frontend. Opening a picker ends the binding: remaining actions don't
+  run behind it. Prompts and pickers keep their own input tables while
+  they hold focus. A standalone view cannot execute editor actions.
 - **Visual movement needs geometry.** Callers supply the
 active viewport in `action.Context`, or just `text_width` for visual
   motions without scrolling. Without a width, visual motions return
