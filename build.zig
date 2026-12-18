@@ -103,15 +103,47 @@ pub fn build(b: *std.Build) void {
     });
     mod.addImport("tree-sitter", tree_sitter.module("tree_sitter"));
 
-    // The grammar and its query belong to the editor library.
-    mod.addIncludePath(b.path("vendor/tree-sitter-zig/src"));
-    mod.addCSourceFile(.{
-        .file = b.path("vendor/tree-sitter-zig/src/parser.c"),
-        .flags = &.{"-std=c11"},
-    });
+    // Each generated parser and its scanner must see their own version
+    // of tree_sitter/parser.h, not another grammar's headers.
+    const Grammar = struct { name: []const u8, src: std.Build.LazyPath, scanner: bool = true };
+    const grammars = [_]Grammar{
+        .{ .name = "zig", .src = b.path("vendor/tree-sitter-zig/src"), .scanner = false },
+        .{ .name = "markdown", .src = b.dependency("tree_sitter_markdown", .{}).path("tree-sitter-markdown/src") },
+        .{ .name = "yaml", .src = b.dependency("tree_sitter_yaml", .{}).path("src") },
+        .{ .name = "json", .src = b.dependency("tree_sitter_json", .{}).path("src"), .scanner = false },
+        .{ .name = "latex", .src = b.dependency("tree_sitter_latex", .{}).path("src") },
+        .{ .name = "toml", .src = b.dependency("tree_sitter_toml", .{}).path("src") },
+        .{ .name = "c", .src = b.dependency("tree_sitter_c", .{}).path("src"), .scanner = false },
+        .{ .name = "python", .src = b.dependency("tree_sitter_python", .{}).path("src") },
+        .{ .name = "julia", .src = b.dependency("tree_sitter_julia", .{}).path("src") },
+        .{ .name = "fish", .src = b.dependency("tree_sitter_fish", .{}).path("src") },
+        .{ .name = "bash", .src = b.dependency("tree_sitter_bash", .{}).path("src") },
+        .{ .name = "typst", .src = b.dependency("tree_sitter_typst", .{}).path("src") },
+    };
+    for (grammars) |grammar| {
+        const parser = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true });
+        parser.addIncludePath(grammar.src);
+        parser.addCSourceFiles(.{
+            .root = grammar.src,
+            .files = if (grammar.scanner) &.{ "parser.c", "scanner.c" } else &.{"parser.c"},
+            .flags = &.{"-std=c11"},
+        });
+        mod.linkLibrary(b.addLibrary(.{
+            .name = b.fmt("tree-sitter-{s}", .{grammar.name}),
+            .root_module = parser,
+            .linkage = .static,
+        }));
+    }
     mod.addAnonymousImport("zig_highlights", .{
         .root_source_file = b.path("vendor/tree-sitter-zig/queries/highlights.scm"),
     });
+    b.installDirectory(.{
+        .source_dir = b.path("LICENSES"),
+        .install_dir = .prefix,
+        .install_subdir = "share/licenses/fie",
+    });
+    b.installFile("vendor/tree-sitter-zig/LICENSE", "share/licenses/fie/tree-sitter-zig.txt");
+    b.installFile("vendor/zig-tree-sitter/LICENSE", "share/licenses/fie/zig-tree-sitter.txt");
 
     // This declares intent for the executable to be installed into the
     // install prefix when running `zig build` (i.e. when executing the default

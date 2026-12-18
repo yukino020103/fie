@@ -803,14 +803,14 @@ test "Editor opens each file once, in its language" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "a.zig", .data = "fn a() void {}\n" });
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "notes.md", .data = "# notes\n" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "notes.txt", .data = "# notes\n" });
     try tmp.dir.symLink(std.testing.io, "a.zig", "link.zig", .{});
     var editor: Editor = .init(gpa, std.testing.io, tmp.dir, &keymap.default);
     defer editor.deinit();
 
     const a = try editor.open("a.zig");
     try std.testing.expect(editor.view(a).buffer.syntax != null);
-    const notes = try editor.open("notes.md");
+    const notes = try editor.open("notes.txt");
     try std.testing.expect(editor.view(notes).buffer.syntax == null);
     try std.testing.expectEqual(notes, editor.focused.?);
     // The same file by another path is the same view, which gets focus.
@@ -823,6 +823,51 @@ test "Editor opens each file once, in its language" {
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "b.zig", .data = "" });
     const b = try editor.open("b.zig");
     try std.testing.expectEqual(editor.view(a).buffer.syntax.?.grammar, editor.view(b).buffer.syntax.?.grammar);
+}
+
+test "language highlights follow edits and undo in opened files" {
+    const highlight = @import("highlight.zig");
+    const theme = @import("theme.zig").night;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var editor: Editor = .init(gpa, std.testing.io, tmp.dir, &keymap.default);
+    defer editor.deinit();
+    var spans: std.ArrayList(highlight.Highlight) = .empty;
+    defer spans.deinit(gpa);
+
+    const Case = struct { []const u8, []const u8, []const u8, highlight.HighlightId };
+    for ([_]Case{
+        .{ "readme.md", "# Title\n", "Title", .@"markup.heading.1" },
+        .{ "app.yml", "port: 8080\n", "port", .property },
+        .{ "app.json", "{\"key\": \"value\"}\n", "key", .property },
+        .{ "paper.tex", "\\section{Title}\n", "Title", .@"markup.heading.3" },
+        .{ "app.toml", "[app]\nport = 8080\n", "port", .property },
+        .{ "main.c", "int main(void) { return 0; }\n", "main", .function },
+        .{ "main.py", "def greet(name):\n    return name\n", "greet", .function },
+        .{ "main.jl", "function square(x)\n    return x * x\nend\n", "function", .@"keyword.function" },
+        .{ "config.fish", "if test -n \"$x\"\n    echo hi\nend\n", "if", .@"keyword.conditional" },
+        .{ "build.sh", "echo \"hello\"\n", "echo", .@"function.builtin" },
+        .{ "paper.typ", "= Title\n", "Title", .@"markup.heading.1" },
+    }) |case| {
+        const path, const source, const token, const id = case;
+        errdefer std.debug.print("highlighting {s} in {s}\n", .{ token, path });
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = path, .data = source });
+        const view = editor.view(try editor.open(path));
+        const buf = view.buffer;
+        const start = std.mem.indexOf(u8, source, token).?;
+        for ([_]usize{ 0, 1, 0 }, 0..) |shift, step| {
+            if (step == 1) {
+                try press(&editor, "i");
+                try view.pasteText("\n");
+                try press(&editor, "<esc>");
+            } else if (step == 2) try press(&editor, "u");
+            const range = @import("document.zig").Range{ .start = start + shift, .end = start + shift + token.len };
+            try buf.syntax.?.highlights(gpa, &buf.document, range, &spans);
+            try std.testing.expectEqualSlices(highlight.Highlight, &.{.{ .range = range, .id = id }}, spans.items);
+            try std.testing.expect(!std.meta.eql(theme.ui.get(.text).fg, theme.highlights.get(id).fg));
+        }
+    }
 }
 
 test "headless visual keys fail without falling back or leaking the count to the next motion" {

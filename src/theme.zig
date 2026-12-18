@@ -129,6 +129,18 @@ pub fn tokyoNight(comptime solid_background: bool) Theme {
         .{ .operator, .{ .fg = rgb(0x89ddff) } },
         .{ .label, .{ .fg = blue } },
         .{ .comment, .{ .fg = muted, .italic = true } },
+        .{ .property, .{ .fg = blue } },
+        .{ .attribute, .{ .fg = yellow } },
+        .{ .tag, .{ .fg = magenta } },
+        .{ .@"punctuation.special", .{ .fg = cyan } },
+        .{ .@"markup.heading", .{ .fg = blue, .bold = true } },
+        .{ .@"markup.quote", .{ .fg = muted, .italic = true } },
+        .{ .@"markup.list", .{ .fg = cyan } },
+        .{ .@"markup.link", .{ .fg = aqua, .underline = .single } },
+        .{ .@"markup.raw", .{ .fg = green } },
+        .{ .@"markup.math", .{ .fg = orange } },
+        .{ .@"markup.strong", .{ .bold = true } },
+        .{ .@"markup.italic", .{ .italic = true } },
     });
 }
 

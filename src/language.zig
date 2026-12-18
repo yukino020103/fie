@@ -24,8 +24,31 @@ pub const zig: Language = .{
     .highlights = @embedFile("zig_highlights"),
 };
 
+/// The other grammars export tree_sitter_<name> and use fie's queries.
+fn languageSpec(comptime name: []const u8, extensions: []const []const u8) Language {
+    return .{
+        .name = name,
+        .extensions = extensions,
+        .tree_sitter = @extern(*const fn () callconv(.c) *const ts.Language, .{ .name = "tree_sitter_" ++ name }),
+        .highlights = @embedFile("queries/" ++ name ++ ".scm"),
+    };
+}
+
 /// The languages compiled into fie.
-pub const bundled = [_]Language{zig};
+pub const bundled = [_]Language{
+    zig,
+    languageSpec("markdown", &.{ "md", "markdown" }),
+    languageSpec("yaml", &.{ "yaml", "yml" }),
+    languageSpec("json", &.{"json"}),
+    languageSpec("latex", &.{ "tex", "latex", "sty", "cls" }),
+    languageSpec("toml", &.{"toml"}),
+    languageSpec("c", &.{ "c", "h" }),
+    languageSpec("python", &.{ "py", "pyi" }),
+    languageSpec("julia", &.{"jl"}),
+    languageSpec("fish", &.{"fish"}),
+    languageSpec("bash", &.{ "bash", "sh" }),
+    languageSpec("typst", &.{"typ"}),
+};
 
 /// The language of the file at `path`, by the extension after the last dot
 /// of its name, compared exactly; null for none. A name whose only dot
@@ -85,7 +108,8 @@ test "a file's language goes by its extension" {
     try std.testing.expectEqual(&bundled[0], forPath("src/main.zig").?);
     try std.testing.expectEqual(&bundled[0], forPath("build.zig.zon").?);
     try std.testing.expectEqual(&bundled[0], forPath("a.tar.zig").?);
-    try std.testing.expectEqual(null, forPath("README.md"));
+    try std.testing.expectEqual(forPath("README.md").?, forPath("notes.markdown").?);
+    try std.testing.expectEqual(null, forPath("notes.txt"));
     try std.testing.expectEqual(null, forPath("Makefile"));
     try std.testing.expectEqual(null, forPath(".zig"));
     try std.testing.expectEqual(null, forPath("MAIN.ZIG"));
@@ -97,7 +121,7 @@ test "a grammar is compiled once and shared" {
     defer languages.deinit();
     const first = (try languages.grammarFor("a.zig")).?;
     try std.testing.expectEqual(first, (try languages.grammarFor("b.zon")).?);
-    try std.testing.expectEqual(null, try languages.grammarFor("notes.md"));
+    try std.testing.expectEqual(null, try languages.grammarFor("notes.txt"));
 }
 
 test "a grammar that fails to compile is not kept" {

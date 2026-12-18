@@ -9,9 +9,8 @@ The implementation and tests live together in
 
 - **Languages are compiled into fie.** Each has a name, the file
   extensions that mark its files, its Tree-sitter language and its
-  highlight query. Today there is only Zig, for `zig` and `zon` files, as in
-  Helix; the grammar parses a ZON file with an error, so its highlighting
-  is approximate.
+  highlight query. Zig also handles ZON, whose highlighting is approximate
+  because the Zig parser reports an error for a ZON document.
 - **A file's language goes by its extension,** the part after the last dot
   of its name, compared exactly: `MAIN.ZIG` has no language, and neither
   has a name whose only dot starts it, such as `.zig`.
@@ -20,10 +19,38 @@ The implementation and tests live together in
   every later one, until `deinit`; a failed compilation keeps nothing. Each
   grammar is allocated on its own, so buffers can borrow it.
 
+| Language | Extensions |
+|---|---|
+| Zig | `.zig`, `.zon` |
+| Markdown | `.md`, `.markdown` |
+| YAML | `.yaml`, `.yml` |
+| JSON | `.json` |
+| LaTeX | `.tex`, `.latex`, `.sty`, `.cls` |
+| TOML | `.toml` |
+| C | `.c`, `.h` |
+| Python | `.py`, `.pyi` |
+| Julia | `.jl` |
+| fish | `.fish` |
+| Bash | `.bash`, `.sh` |
+| Typst | `.typ` |
+
+Markdown highlights blocks such as headings, lists, quotations and code
+fences. It doesn't parse inline Markdown such as emphasis and code spans.
+Each document uses one grammar: code embedded in another language doesn't
+switch highlighters. The same rules apply in [file previews](workspace.md#previews).
+
+Add languages for concrete editing workflows, with a pinned parser and
+tests that check visible tokens after edits and undo. Extend the predicate
+subset only when a bundled query needs semantics that cannot be expressed
+with the existing checks. Treat embedded languages as a separate change:
+they require tracking more than one syntax tree through edits.
+
 ## Syntax
 
 The implementation and tests live together in [src/syntax.zig](../src/syntax.zig).
-The tests use the vendored Zig grammar and its highlight query.
+The syntax tests use the vendored Zig grammar and its highlight query.
+The [editor tests](../src/editor.zig) exercise the other
+[queries](../src/queries) when opening, editing and undoing changes.
 
 - **A `Grammar` is one language and its highlight query.** Documents in
   that language share it. Each capture maps to a `HighlightId` through

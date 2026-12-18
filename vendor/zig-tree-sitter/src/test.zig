@@ -2,11 +2,12 @@ const build = @import("build");
 const std = @import("std");
 const testing = std.testing;
 const ts = @import("root.zig");
-const c = @import("tree-sitter-c");
 const Language = ts.Language;
 
+extern fn tree_sitter_c() callconv(.c) *const Language;
+
 test "Language" {
-    const language = Language.fromRaw(c.language());
+    const language = tree_sitter_c();
     defer language.destroy();
 
     try testing.expectEqual(15, language.abiVersion());
@@ -30,7 +31,7 @@ test "Language" {
 }
 
 test "LookaheadIterator" {
-    const language = Language.fromRaw(c.language());
+    const language = tree_sitter_c();
     defer language.destroy();
 
     const state = language.nextState(1, 161);
@@ -57,7 +58,7 @@ test "LookaheadIterator" {
 }
 
 test "Parser" {
-    const language = Language.fromRaw(c.language());
+    const language = tree_sitter_c();
     defer language.destroy();
 
     const parser = ts.Parser.create();
@@ -74,7 +75,7 @@ test "Parser" {
 }
 
 test "Tree" {
-    const language = Language.fromRaw(c.language());
+    const language = tree_sitter_c();
     defer language.destroy();
 
     const parser = ts.Parser.create();
@@ -123,7 +124,7 @@ test "Tree" {
 }
 //
 test "TreeCursor" {
-    const language = Language.fromRaw(c.language());
+    const language = tree_sitter_c();
     defer language.destroy();
 
     const parser = ts.Parser.create();
@@ -177,7 +178,7 @@ test "Node" {
     ts.setAllocator(testing.allocator);
     defer ts.setAllocator(null);
 
-    const language = Language.fromRaw(c.language());
+    const language = tree_sitter_c();
     defer language.destroy();
 
     const parser = ts.Parser.create();
@@ -264,7 +265,7 @@ test "Node" {
 }
 
 test "Query" {
-    const language = Language.fromRaw(c.language());
+    const language = tree_sitter_c();
     defer language.destroy();
 
     var error_offset: u32 = 0;
@@ -305,7 +306,7 @@ test "Query" {
 }
 
 test "QueryCursor" {
-    const language = Language.fromRaw(c.language());
+    const language = tree_sitter_c();
     defer language.destroy();
 
     const source =
@@ -394,7 +395,7 @@ test "Wasm" {
 }
 
 test "Node.children" {
-    const language = Language.fromRaw(c.language());
+    const language = tree_sitter_c();
     defer language.destroy();
 
     const parser = ts.Parser.create();
@@ -451,7 +452,7 @@ test "Node.children" {
 }
 
 test "Language.supertypes" {
-    const language = Language.fromRaw(c.language());
+    const language = tree_sitter_c();
     defer language.destroy();
 
     for (language.supertypes()) |supertype| {
@@ -465,7 +466,7 @@ test "Language.supertypes" {
 }
 
 test "QueryCursor limits and ranges" {
-    const language = Language.fromRaw(c.language());
+    const language = tree_sitter_c();
     defer language.destroy();
 
     var error_offset: u32 = 0;
@@ -506,7 +507,7 @@ test "QueryCursor limits and ranges" {
 }
 
 test "Parser.parse with Input callback" {
-    const language = Language.fromRaw(c.language());
+    const language = tree_sitter_c();
     defer language.destroy();
 
     const parser = ts.Parser.create();
@@ -539,7 +540,7 @@ test "Parser.parse with Input callback" {
 }
 
 test "Parser.setLogger" {
-    const language = Language.fromRaw(c.language());
+    const language = tree_sitter_c();
     defer language.destroy();
 
     const parser = ts.Parser.create();
@@ -566,7 +567,7 @@ test "Parser.setLogger" {
 }
 
 test "Parser.parseWithOptions progress callback" {
-    const language = Language.fromRaw(c.language());
+    const language = tree_sitter_c();
     defer language.destroy();
 
     const parser = ts.Parser.create();
@@ -607,7 +608,7 @@ test "Parser.parseWithOptions progress callback" {
 }
 
 test "format" {
-    const language = Language.fromRaw(c.language());
+    const language = tree_sitter_c();
     defer language.destroy();
 
     const lang_str = try std.fmt.allocPrint(testing.allocator, "{f}", .{language});
@@ -626,7 +627,7 @@ test "format" {
 }
 
 test "Tree.printDotGraph" {
-    const language = Language.fromRaw(c.language());
+    const language = tree_sitter_c();
     defer language.destroy();
     const parser = ts.Parser.create();
     defer parser.destroy();
@@ -644,7 +645,7 @@ test "Tree.printDotGraph" {
 }
 
 test "Parser.printDotGraphs" {
-    const language = Language.fromRaw(c.language());
+    const language = tree_sitter_c();
     defer language.destroy();
     const parser = ts.Parser.create();
     defer parser.destroy();

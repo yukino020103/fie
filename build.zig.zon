@@ -39,6 +39,51 @@
         .tree_sitter = .{
             .path = "vendor/zig-tree-sitter",
         },
+        .tree_sitter_markdown = .{
+            .url = "https://codeload.github.com/tree-sitter-grammars/tree-sitter-markdown/tar.gz/41ff24a6c775492c543b09228aeb98d1cd2b3a0f",
+            .hash = "N-V-__8AAP9XVABr5KsZTXvcDyJk7qu2PQc0r4e1uFczkpyy",
+        },
+        .tree_sitter_yaml = .{
+            .url = "https://codeload.github.com/tree-sitter-grammars/tree-sitter-yaml/tar.gz/7708026449bed86239b1cd5bce6e3c34dbca6415",
+            .hash = "N-V-__8AAKAZHQAzJI0VPpVIr_ghroKVLgcuo19vFT5dXs3H",
+        },
+        .tree_sitter_json = .{
+            .url = "https://codeload.github.com/tree-sitter/tree-sitter-json/tar.gz/ee35a6ebefcef0c5c416c0d1ccec7370cfca5a24",
+            .hash = "N-V-__8AACVXAgA_t-N8nrK20OmKiOtw3RhaBCAnXwQIiQ8g",
+        },
+        .tree_sitter_latex = .{
+            .url = "https://registry.npmjs.org/@pfoerster/tree-sitter-latex/-/tree-sitter-latex-0.6.0.tgz",
+            .hash = "N-V-__8AABFSpQLcC4tEMQPdorPor0eWc8ucrE7AAE9-wuGK",
+        },
+        .tree_sitter_toml = .{
+            .url = "https://codeload.github.com/tree-sitter-grammars/tree-sitter-toml/tar.gz/64b56832c2cffe41758f28e05c756a3a98d16f41",
+            .hash = "N-V-__8AAKI7BABbJ5LWswYbVPhQVdmSYR9zKxmZ7ob_RSNI",
+        },
+        .tree_sitter_c = .{
+            // Same generated parser as v0.24.2 without its Zig 0.16 build script.
+            .url = "https://static.crates.io/crates/tree-sitter-c/tree-sitter-c-0.24.2.crate",
+            .hash = "N-V-__8AAAojQQAC-fqBYa4Zcy5x51U3F-Fx-XC3k-VRIXrm",
+        },
+        .tree_sitter_python = .{
+            .url = "https://codeload.github.com/tree-sitter/tree-sitter-python/tar.gz/293fdc02038ee2bf0e2e206711b69c90ac0d413f",
+            .hash = "N-V-__8AAK21PgAb_K86C9arl06radxCV934N2VALHkf1vDH",
+        },
+        .tree_sitter_julia = .{
+            .url = "https://codeload.github.com/tree-sitter/tree-sitter-julia/tar.gz/e0f9dcd180fdcfcfa8d79a3531e11d99e79321d3",
+            .hash = "N-V-__8AANM3dgEHbTWQOhZYtmM0WNzeGYHqVjx7p54PUFBn",
+        },
+        .tree_sitter_fish = .{
+            .url = "https://codeload.github.com/ram02z/tree-sitter-fish/tar.gz/fa2143f5d66a9eb6c007ba9173525ea7aaafe788",
+            .hash = "N-V-__8AABczCgDdJ-OLQ-il64wS4PluVmDy7sxh6sLzQPS5",
+        },
+        .tree_sitter_bash = .{
+            .url = "https://codeload.github.com/tree-sitter/tree-sitter-bash/tar.gz/a06c2e4415e9bc0346c6b86d401879ffb44058f7",
+            .hash = "N-V-__8AANjenwCy_cXlIbU8nqBzGxMlEHVokLZJYrmIXtoz",
+        },
+        .tree_sitter_typst = .{
+            .url = "https://codeload.github.com/SeniorMars/tree-sitter-typst/tar.gz/1acd48c90d260bc9f8a99f903d3e2a8031bc7aae",
+            .hash = "N-V-__8AAB7HCwFnxgDGjdUyP4ze4gFsWMqSpHUJcUgfIY3V",
+        },
         .zlob = .{
             .url = "git+https://github.com/dmtrKovalenko/zlob.git#dc8b987eaa783346d03ef36dbac7ea6dcbc4baca",
             .hash = "zlob-1.8.4-zzE2lRFcDAAtgoAXu4fC2jPDKhJ4wElWcg0faeYvZeya",
@@ -48,6 +93,9 @@
         "build.zig",
         "build.zig.zon",
         "src",
+        "tools",
+        "LICENSES",
+        "vendor",
         // For example...
         //"LICENSE",
         //"README.md",

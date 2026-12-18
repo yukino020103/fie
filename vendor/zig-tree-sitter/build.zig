@@ -99,14 +99,16 @@ pub fn build(b: *std.Build) !void {
     // HACK: fetch tree-sitter-c only for tests (ziglang/zig#19914)
     if (b.pkg_hash.len > 0) return;
     if (b.option(bool, "test", "Fetch test dependencies") orelse false) {
-        const ts_c_dep = b.lazyDependency("tree-sitter-c", .{
-            .target = target,
-            .optimize = optimize,
-        });
+        const ts_c_dep = b.lazyDependency("tree-sitter-c", .{});
         if (ts_c_dep) |dep| {
-            const depmod = dep.module("tree-sitter-c");
-            depmod.addImport("tree-sitter", module);
-            test_mod.addImport("tree-sitter-c", depmod);
+            const ts_c_src = dep.path("src");
+            test_mod.link_libc = true;
+            test_mod.addIncludePath(ts_c_src);
+            test_mod.addCSourceFiles(.{
+                .root = ts_c_src,
+                .files = &.{"parser.c"},
+                .flags = &.{"-std=c11"},
+            });
 
             if (enable_wasm) {
                 const run_curl = b.addSystemCommand(&.{ "curl", "-LSsf", wasm_url, "-o" });
