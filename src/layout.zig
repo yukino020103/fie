@@ -256,11 +256,16 @@ pub const Rows = struct {
             }
             const doc = self.layout.chars.doc;
             if (self.layout.end == doc.len()) return null;
+            // The character scan stopped at the LF. Reuse the rest of
+            // its leaf for the next line, but never scan a second leaf
+            // looking for the far boundary of a long line.
+            const start = self.layout.end + 1;
+            const rest = self.layout.chars.chunk;
+            const chunk = if (rest.len > 1) rest[1..] else doc.rope.chunkAt(start);
             self.line += 1;
-            self.layout = LineLayout.init(doc, .{
-                .start = self.layout.end + 1,
-                .end = lineEnd(doc, self.line),
-            }, options);
+            const end = if (std.mem.findScalar(u8, chunk, '\n')) |i| start + i else lineEnd(doc, self.line);
+            self.layout = LineLayout.init(doc, .{ .start = start, .end = end }, options);
+            self.layout.chars.chunk = chunk;
         }
     }
 };
@@ -509,6 +514,26 @@ test "visible characters round trip across reflow, reduced indentation and repla
             try std.testing.expectEqual(offset, offsetAtColumn(&doc, row, pos.column, options));
         }
     }
+}
+
+test "adjacent rows cross leaf boundaries at LF and inside a character" {
+    var text: [3075]u8 = @splat('x');
+    // Empty line between two leaves, then a split scalar just before
+    // its LF, and a line whose LF is in another leaf.
+    @memcpy(text[2047..2050], "日");
+    const ends = [_]usize{ 5, 1023, 1024, 2050, 3072, 3074 };
+    for (ends) |end| text[end] = '\n';
+    var doc = try Document.init(&text, std.testing.allocator);
+    defer doc.deinit();
+    var rows = Rows.init(&doc, 0, .{ .width = 2048, .tab_width = 4 });
+    var start: usize = 0;
+    for (ends ++ [_]usize{text.len}, 0..) |end, line| {
+        const row = rows.next() orelse return error.MissingRow;
+        try std.testing.expectEqual(line, row.line);
+        try std.testing.expectEqual(Range{ .start = start, .end = end }, row.visual.range);
+        start = end + 1;
+    }
+    try std.testing.expect(rows.next() == null);
 }
 
 test "counted movement agrees with forward traversal across wraps, empty lines and LF" {
