@@ -77,6 +77,10 @@ pub const Syntax = struct {
     captures: std.ArrayList(Capture) = .empty,
     open: std.ArrayList(u32) = .empty,
     text: std.ArrayList(u8) = .empty,
+    /// Highlights for `visible_range`, filled by `visibleHighlights`.
+    visible_spans: std.ArrayList(Highlight) = .empty,
+    /// The range `visible_spans` holds, or null when it needs refilling.
+    visible_range: ?Range = null,
 
     const Capture = struct {
         start: u32,
@@ -120,6 +124,7 @@ pub const Syntax = struct {
     /// `Syntax` can only be deinitialized.
     pub fn edit(self: *Syntax, doc: *const Document, changes: []const Change) error{DocumentTooLarge}!void {
         if (changes.len == 0) return;
+        self.visible_range = null;
         std.debug.assert(changes[0].version == self.version + 1);
         for (changes[0 .. changes.len - 1], changes[1..]) |a, b| std.debug.assert(b.version == a.version + 1);
         std.debug.assert(doc.version == changes[changes.len - 1].version);
@@ -155,6 +160,7 @@ pub const Syntax = struct {
         self.captures.deinit(gpa);
         self.open.deinit(gpa);
         self.text.deinit(gpa);
+        self.visible_spans.deinit(gpa);
         self.cursor.destroy();
         self.tree.destroy();
         self.parser.destroy();
@@ -217,6 +223,21 @@ pub const Syntax = struct {
             try self.open.append(gpa, @intCast(index));
         }
         while (self.open.pop()) |top| try painter.paintTo(captures[top].end, captures[top].id);
+    }
+
+    /// Borrow the last exact range until the next miss, edit or deinit.
+    /// As with `highlights`, use the document and allocator of this tree.
+    pub fn visibleHighlights(self: *Syntax, gpa: Allocator, doc: *const Document, range: Range) ![]const Highlight {
+        std.debug.assert(doc.version == self.version);
+        if (self.visible_range) |cached| {
+            if (cached.start == range.start and cached.end == range.end) return self.visible_spans.items;
+        }
+        // Drop the old key before touching `visible_spans`, so a failed refill
+        // cannot leave it pointing at a cleared or partial list.
+        self.visible_range = null;
+        try self.highlights(gpa, doc, range, &self.visible_spans);
+        self.visible_range = range;
+        return self.visible_spans.items;
     }
 
     fn passesPredicates(self: *Syntax, gpa: Allocator, rope: *const Rope, match: ts.Query.Match) !bool {
@@ -728,6 +749,75 @@ test "Syntax cuts spans to the requested range" {
         error.InvalidRange,
         renderHighlights(zig_highlights, "fn foo() void{}", .{ .start = 0, .end = 16 }),
     );
+}
+
+test "visible highlights match uncached queries across clipping, empty results and edits" {
+    const gpa = std.testing.allocator;
+    var grammar = try Grammar.init(gpa, zig_language.tree_sitter(), "(function_declaration) @function");
+    defer grammar.deinit(gpa);
+    var doc = try Document.init("fn f() void {\n    return;\n}\n", gpa);
+    defer doc.deinit();
+    var syntax = try Syntax.init(&grammar, &doc);
+    defer syntax.deinit(gpa);
+    var expected: std.ArrayList(Highlight) = .empty;
+    defer expected.deinit(gpa);
+
+    const inside: Range = .{ .start = 15, .end = 20 };
+    for ([_]Range{
+        inside,
+        .{ .start = 0, .end = doc.len() },
+        .{ .start = doc.len() - 1, .end = doc.len() },
+        .{ .start = 0, .end = 0 },
+        inside,
+    }) |range| {
+        try syntax.highlights(gpa, &doc, range, &expected);
+        for (0..2) |_| {
+            const spans = try syntax.visibleHighlights(gpa, &doc, range);
+            try std.testing.expectEqualSlices(Highlight, expected.items, spans);
+        }
+    }
+    try std.testing.expectEqualSlices(Highlight, &.{.{ .range = inside, .id = .function }}, expected.items);
+
+    // An edit outside the visible range can change the enclosing token
+    // without shifting a single byte of the viewport.
+    const change = (try doc.replace(.{ .start = 0, .end = 2 }, "//")).?;
+    try syntax.edit(&doc, &.{change});
+    try std.testing.expectEqual(0, (try syntax.visibleHighlights(gpa, &doc, inside)).len);
+    try std.testing.expectError(error.InvalidRange, syntax.visibleHighlights(gpa, &doc, .{ .start = 0, .end = doc.len() + 1 }));
+}
+
+test "Syntax.visibleHighlights drops the old key before a failed refill" {
+    const gpa = std.testing.allocator;
+    var grammar = try Grammar.init(gpa, zig_language.tree_sitter(), zig_highlights);
+    defer grammar.deinit(gpa);
+    var doc = try Document.init("const a = 1;\nconst b = 2;\nconst c = 3;\n", gpa);
+    defer doc.deinit();
+    var failing = std.testing.FailingAllocator.init(gpa, .{});
+    const alloc = failing.allocator();
+    var syntax = try Syntax.init(&grammar, &doc);
+    defer syntax.deinit(alloc);
+
+    const tiny: Range = .{ .start = 0, .end = 5 };
+    const all: Range = .{ .start = 0, .end = doc.len() };
+    var expected: std.ArrayList(Highlight) = .empty;
+    defer expected.deinit(alloc);
+
+    try syntax.highlights(alloc, &doc, tiny, &expected);
+    const warmed = try syntax.visibleHighlights(alloc, &doc, tiny);
+    try std.testing.expectEqualSlices(Highlight, expected.items, warmed);
+
+    // Fail every allocation and resize while refilling a wider range.
+    failing.fail_index = failing.alloc_index;
+    failing.resize_fail_index = failing.resize_index;
+    try std.testing.expectError(error.OutOfMemory, syntax.visibleHighlights(alloc, &doc, all));
+    failing.fail_index = std.math.maxInt(usize);
+    failing.resize_fail_index = std.math.maxInt(usize);
+
+    // The failed miss must not leave the old key pointing at a cleared or
+    // partial list: both ranges recompute cleanly once memory is back.
+    try std.testing.expectEqualSlices(Highlight, expected.items, try syntax.visibleHighlights(alloc, &doc, tiny));
+    try syntax.highlights(alloc, &doc, all, &expected);
+    try std.testing.expectEqualSlices(Highlight, expected.items, try syntax.visibleHighlights(alloc, &doc, all));
 }
 
 test "Syntax matches Lua patterns like Lua" {

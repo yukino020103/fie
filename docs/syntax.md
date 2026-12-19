@@ -111,15 +111,14 @@ background when constructing a theme in code.
 - **Syntax colors follow highlight names.** The nearest defined dotted
   ancestor supplies the entire style when a name has none. Unspecified
   colors fall back to the text style, then to the frontend default.
-  The [renderer](../src/tui/renderer.zig) queries the visible byte range once
-  per document redraw for a buffer with syntax, including partially visible
-  tokens. With a dedicated prompt row, opening, editing and cancelling the
+  With a dedicated prompt row, opening, editing and cancelling the
   command prompt redraw just that row.
-- **Known performance issue:** even a cursor-only redraw repeats the
-  highlight query when the document and visible byte range haven't changed.
-  Keep the current behavior for now. If profiling shows a navigation cost
-  worth addressing, consider reusing the last exact range in `Syntax`,
-  invalidating it on edits. This would not speed up the first frame.
+- **Each `Syntax` keeps one visible range.** The [renderer](../src/tui/renderer.zig)
+  borrows the last result of `visibleHighlights` when the byte range matches
+  exactly, including partially visible tokens. Moving the cursor doesn't
+  invalidate it. Editing the document or requesting a different range does.
+  A failed query leaves no valid entry. `highlights` still runs the query
+  directly and writes into the caller's list.
 - **Decorations layer over syntax.** The focused-line underline leaves
   token colors intact. A selection changes the background, preserving
   syntax colors where distinguishable. Block cursors take precedence.

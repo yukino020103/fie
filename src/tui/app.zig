@@ -88,7 +88,6 @@ pub fn run(process: std.process.Init, editor: *fie.editor.Editor) !void {
     defer popup.deinit();
     const depth = Depth.detect(&term.vx.caps, process.environ_map.get("TERM") orelse "");
     var renderer = Renderer.init(&fie.theme.night, depth);
-    defer renderer.deinit(process.gpa);
     // Never postpone an outstanding checkpoint when more input arrives.
     // A deadline on the input wait handles idle editors without a worker.
     const Clock = std.Io.Clock;

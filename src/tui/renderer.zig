@@ -86,15 +86,9 @@ pub const Display = struct {
 pub const Renderer = struct {
     numbers: LineNumbers = .hybrid,
     styles: Theme,
-    spans: std.ArrayList(fie.highlight.Highlight) = .empty,
 
     pub fn init(source: *const fie.theme.Theme, depth: theme.Depth) Renderer {
         return .{ .styles = Theme.init(source, depth) };
-    }
-
-    /// Syntax queries grow the reusable span list with the buffer allocator.
-    pub fn deinit(self: *Renderer, gpa: Allocator) void {
-        self.spans.deinit(gpa);
     }
 
     pub fn bufferName(frame: Allocator, editor: *fie.editor.Editor, id: fie.editor.ViewId) ![]const u8 {
@@ -181,17 +175,17 @@ pub const Renderer = struct {
         var count: usize = 0;
         while (count < storage.len) : (count += 1) storage[count] = iterator.next() orelse break;
         const rows = storage[0..count];
-        self.spans.clearRetainingCapacity();
         var selections: SelectionScan = .{
             .doc = doc,
             .set = if (display.interaction) |it| it.selections else null,
         };
+        var spans: []const fie.highlight.Highlight = &.{};
         if (rows.len != 0) {
             if (display.syntax) |source| {
-                try source.tree.highlights(source.gpa, doc, .{
+                spans = try source.tree.visibleHighlights(source.gpa, doc, .{
                     .start = rows[0].visual.range.start,
                     .end = rows[rows.len - 1].visual.range.end,
-                }, &self.spans);
+                });
             }
             const pattern = if (display.interaction) |it| it.pattern else null;
             if (pattern) |literal| {
@@ -206,7 +200,7 @@ pub const Renderer = struct {
                 }, .forward) catch unreachable;
             }
         }
-        var syntax: SyntaxScan = .{ .styles = styles, .spans = self.spans.items };
+        var syntax: SyntaxScan = .{ .styles = styles, .spans = spans };
         for (0..region.height) |y| {
             const cells = windowRow(region, y);
             @memset(cells, .{ .style = styles.role(.text) });
@@ -958,7 +952,6 @@ test "file picker stays safe at zero and tiny sizes" {
     try picker.filter("");
     const prompt: Prompt = .{ .prefix = '>' };
     var renderer = Renderer.init(&fie.theme.night, .rgb);
-    defer renderer.deinit(gpa);
     var frame = std.heap.ArenaAllocator.init(gpa);
     defer frame.deinit();
     for (0..6) |size| {
@@ -988,7 +981,6 @@ test "picker notice stays visible on short screens without covering the prompt" 
     try picker.filter("");
     const prompt: Prompt = .{ .prefix = '>' };
     var renderer = Renderer.init(&fie.theme.night, .rgb);
-    defer renderer.deinit(gpa);
     var frame = std.heap.ArenaAllocator.init(gpa);
     defer frame.deinit();
     const notice = "Ignored a malformed terminal sequence.";
@@ -1036,7 +1028,6 @@ test "full-width file picker shows safe root, counts, highlights and popup help"
     defer prompt.deinit(gpa);
     try prompt.insert(gpa, "picker");
     var renderer = Renderer.init(&fie.theme.night, .rgb);
-    defer renderer.deinit(gpa);
     var frame = std.heap.ArenaAllocator.init(gpa);
     defer frame.deinit();
     var screen = try vaxis.Screen.init(gpa, .{ .cols = 50, .rows = 12, .x_pixel = 0, .y_pixel = 0 });
@@ -1081,7 +1072,6 @@ test "file picker header and empty states track progress, filtering and failure"
     var prompt: Prompt = .{ .prefix = '>' };
     defer prompt.deinit(gpa);
     var renderer = Renderer.init(&fie.theme.night, .rgb);
-    defer renderer.deinit(gpa);
     var frame = std.heap.ArenaAllocator.init(gpa);
     defer frame.deinit();
     var screen = try vaxis.Screen.init(gpa, .{ .cols = 80, .rows = 24, .x_pixel = 0, .y_pixel = 0 });
@@ -1198,7 +1188,6 @@ test "file preview split geometry matches drawn panes at resize thresholds" {
 
     const prompt: Prompt = .{ .prefix = '>' };
     var renderer = Renderer.init(&fie.theme.night, .rgb);
-    defer renderer.deinit(gpa);
     var frame = std.heap.ArenaAllocator.init(gpa);
     defer frame.deinit();
     for ([_]struct { w: u16, h: u16, split: bool }{
@@ -1243,7 +1232,6 @@ test "file preview renders highlighted standalone document with persistent gpa" 
 
     const prompt: Prompt = .{ .prefix = '>' };
     var renderer = Renderer.init(&fie.theme.night, .rgb);
-    defer renderer.deinit(gpa);
     var frame = std.heap.ArenaAllocator.init(gpa);
     var screen = try vaxis.Screen.init(gpa, .{ .cols = 80, .rows = 24, .x_pixel = 0, .y_pixel = 0 });
     defer screen.deinit(gpa);
@@ -1265,6 +1253,19 @@ test "file preview renders highlighted standalone document with persistent gpa" 
     try std.testing.expectEqualStrings("c", first[39].char.grapheme);
     try std.testing.expectEqual([3]u8{ 0xbb, 0x9a, 0xf7 }, first[39].style.fg.rgb);
     try std.testing.expect(second[39].style.italic);
+
+    // Replacing the preview with the same bytes under another language must
+    // not reuse the previous document's spans.
+    try tmp.dir.writeFile(io, .{ .sub_path = "b.md", .data = "const answer = 42;\n// note\n" });
+    try selectOnly(&picker, "b.md");
+    const replacement = try waitSyntax(&progress, &picker, &editor);
+    try std.testing.expect(replacement == .document);
+    try std.testing.expect(replacement.document.syntax != null);
+    try renderer.drawFilePicker(second_frame.allocator(), testWindow(&screen), &editor, &picker, &prompt);
+    try std.testing.expectEqualStrings("c", first[39].char.grapheme);
+    try std.testing.expectEqual(renderer.styles.role(.text), first[39].style);
+    try std.testing.expectEqualStrings("/", second[39].char.grapheme);
+    try std.testing.expectEqual(renderer.styles.role(.text), second[39].style);
 }
 
 test "file preview wraps and clips long standalone content inside its pane" {
@@ -1287,7 +1288,6 @@ test "file preview wraps and clips long standalone content inside its pane" {
 
     const prompt: Prompt = .{ .prefix = '>' };
     var renderer = Renderer.init(&fie.theme.night, .rgb);
-    defer renderer.deinit(gpa);
     var frame = std.heap.ArenaAllocator.init(gpa);
     defer frame.deinit();
     var screen = try vaxis.Screen.init(gpa, .{ .cols = 80, .rows = 24, .x_pixel = 0, .y_pixel = 0 });
@@ -1326,7 +1326,6 @@ test "file preview shows loading, binary, failure and clears stale cells when em
 
     const prompt: Prompt = .{ .prefix = '>' };
     var renderer = Renderer.init(&fie.theme.night, .rgb);
-    defer renderer.deinit(gpa);
     var frame = std.heap.ArenaAllocator.init(gpa);
     defer frame.deinit();
     var screen = try vaxis.Screen.init(gpa, .{ .cols = 80, .rows = 24, .x_pixel = 0, .y_pixel = 0 });
@@ -1417,7 +1416,6 @@ test "file preview reports failed syntax parsing beside truncation" {
 
     const prompt: Prompt = .{ .prefix = '>' };
     var renderer = Renderer.init(&fie.theme.night, .rgb);
-    defer renderer.deinit(gpa);
     var frame = std.heap.ArenaAllocator.init(gpa);
     defer frame.deinit();
     var screen = try vaxis.Screen.init(gpa, .{ .cols = 80, .rows = 24, .x_pixel = 0, .y_pixel = 0 });
@@ -1463,7 +1461,6 @@ test "file preview shows open buffer edits and preserves view state" {
 
     const prompt: Prompt = .{ .prefix = '>' };
     var renderer = Renderer.init(&fie.theme.night, .rgb);
-    defer renderer.deinit(gpa);
     var frame = std.heap.ArenaAllocator.init(gpa);
     defer frame.deinit();
     var screen = try vaxis.Screen.init(gpa, .{ .cols = 80, .rows = 24, .x_pixel = 0, .y_pixel = 0 });
@@ -1495,7 +1492,6 @@ test "file preview indicates truncation outside the body even at the smallest sp
 
     const prompt: Prompt = .{ .prefix = '>' };
     var renderer = Renderer.init(&fie.theme.night, .rgb);
-    defer renderer.deinit(gpa);
     var frame = std.heap.ArenaAllocator.init(gpa);
     defer frame.deinit();
     var screen = try vaxis.Screen.init(gpa, .{ .cols = 80, .rows = 24, .x_pixel = 0, .y_pixel = 0 });
@@ -1539,7 +1535,6 @@ test "file preview hides the pane and reflows at narrow sizes" {
 
     const prompt: Prompt = .{ .prefix = '>' };
     var renderer = Renderer.init(&fie.theme.night, .rgb);
-    defer renderer.deinit(gpa);
     var frame = std.heap.ArenaAllocator.init(gpa);
     defer frame.deinit();
     var screen = try vaxis.Screen.init(gpa, .{ .cols = 80, .rows = 24, .x_pixel = 0, .y_pixel = 0 });
@@ -1583,7 +1578,6 @@ test "picker previews unsaved text near the hidden cursor, without moving the vi
     try picker.filter(prompt.text.items);
 
     var renderer = Renderer.init(&fie.theme.night, .rgb);
-    defer renderer.deinit(gpa);
     var screen = try vaxis.Screen.init(gpa, .{ .cols = 100, .rows = 16, .x_pixel = 0, .y_pixel = 0 });
     defer screen.deinit(gpa);
     @memset(screen.buf, .{ .char = .{ .grapheme = "#", .width = 1 } });
@@ -1622,7 +1616,6 @@ test "narrow buffer picker hides the preview, clips wide names and clears stale 
     defer picker.deinit();
     const prompt: Prompt = .{ .prefix = '>' };
     var renderer = Renderer.init(&fie.theme.night, .mono);
-    defer renderer.deinit(gpa);
     var frame = std.heap.ArenaAllocator.init(gpa);
     defer frame.deinit();
     for (0..21) |size| {
@@ -1652,7 +1645,6 @@ test "buffer name and status escape unusual paths" {
     const id = try editor.open(raw);
     const view = editor.view(id);
     var renderer = Renderer.init(&fie.theme.night, .rgb);
-    defer renderer.deinit(gpa);
     var frame = std.heap.ArenaAllocator.init(gpa);
     defer frame.deinit();
     const name = try Renderer.bufferName(frame.allocator(), &editor, id);
@@ -1679,7 +1671,6 @@ test "both pickers show escaped unusual names" {
     _ = try editor.open("a\xffb");
     const prompt: Prompt = .{ .prefix = '>' };
     var renderer = Renderer.init(&fie.theme.night, .mono);
-    defer renderer.deinit(gpa);
     var frame = std.heap.ArenaAllocator.init(gpa);
     defer frame.deinit();
 
@@ -1722,7 +1713,6 @@ test "a nested document region matches full-screen text at the same width withou
     var frame = std.heap.ArenaAllocator.init(gpa);
     defer frame.deinit();
     var renderer = Renderer.init(&fie.theme.night, .rgb);
-    defer renderer.deinit(gpa);
 
     var full = try vaxis.Screen.init(gpa, .{ .cols = 16, .rows = 8, .x_pixel = 0, .y_pixel = 0 });
     defer full.deinit(gpa);
@@ -1767,7 +1757,6 @@ test "standalone document wraps inside its window without cursor or focused line
     var frame = std.heap.ArenaAllocator.init(gpa);
     defer frame.deinit();
     var renderer = Renderer.init(&fie.theme.night, .rgb);
-    defer renderer.deinit(gpa);
     var screen = try vaxis.Screen.init(gpa, .{ .cols = 14, .rows = 5, .x_pixel = 0, .y_pixel = 0 });
     defer screen.deinit(gpa);
     @memset(screen.buf, .{ .char = .{ .grapheme = "#", .width = 1 } });
@@ -1805,7 +1794,6 @@ test "clipped regions reflow at their visible width, keep independent anchors an
     var frame = std.heap.ArenaAllocator.init(gpa);
     defer frame.deinit();
     var renderer = Renderer.init(&fie.theme.night, .rgb);
-    defer renderer.deinit(gpa);
     var screen = try vaxis.Screen.init(gpa, .{ .cols = 12, .rows = 6, .x_pixel = 0, .y_pixel = 0 });
     defer screen.deinit(gpa);
     @memset(screen.buf, .{ .char = .{ .grapheme = "#", .width = 1 } });
@@ -1857,7 +1845,6 @@ test "Zig syntax survives selection, soft wrap, clipping, edits and history" {
     var frame = std.heap.ArenaAllocator.init(gpa);
     defer frame.deinit();
     var renderer = Renderer.init(&fie.theme.night, .rgb);
-    defer renderer.deinit(gpa);
     renderer.area(&screen).fit(&vp);
     try renderer.draw(frame.allocator(), testWindow(&screen), &view, &vp, "a.zig", null, .{});
     const first = screenRow(&screen, 0)[4..];
@@ -1916,6 +1903,34 @@ test "Zig syntax survives selection, soft wrap, clipping, edits and history" {
     try std.testing.expect(first[2].style.italic);
 }
 
+test "reused viewport highlights follow a save-as language change" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.zig", .data = "const s = \"abc\";\n" });
+    var editor = fie.editor.Editor.init(gpa, io, tmp.dir, &fie.keymap.default);
+    defer editor.deinit();
+    const id = try editor.open("a.zig");
+    const view = editor.view(id);
+    var vp = try Viewport.init(view.buffer, 0, 0);
+    defer vp.deinit();
+    var screen = try vaxis.Screen.init(gpa, .{ .cols = 40, .rows = 4, .x_pixel = 0, .y_pixel = 0 });
+    defer screen.deinit(gpa);
+    var frame = std.heap.ArenaAllocator.init(gpa);
+    defer frame.deinit();
+    var renderer = Renderer.init(&fie.theme.night, .rgb);
+    renderer.area(&screen).fit(&vp);
+    try renderer.draw(frame.allocator(), testWindow(&screen), view, &vp, "a.zig", null, .{});
+    const cell = &screenRow(&screen, 0)[5]; // 'o' in const, clear of the cursor
+    try std.testing.expectEqual([3]u8{ 0xbb, 0x9a, 0xf7 }, cell.style.fg.rgb);
+    const version = view.buffer.document.version;
+    try editor.saveAs(id, "note.md");
+    try std.testing.expectEqual(version, view.buffer.document.version);
+    try renderer.draw(frame.allocator(), testWindow(&screen), view, &vp, "note.md", null, .{});
+    try std.testing.expectEqual(renderer.styles.role(.text).fg, cell.style.fg);
+}
+
 test "plain text, empty space, gutter and status share the chosen background" {
     const gpa = std.testing.allocator;
     var buf = try fie.buffer.Buffer.init(gpa, "const", null);
@@ -1935,7 +1950,6 @@ test "plain text, empty space, gutter and status share the chosen background" {
     inline for (.{ false, true }) |solid| {
         const source = comptime fie.theme.tokyoNight(solid);
         var renderer = Renderer.init(&source, .rgb);
-        defer renderer.deinit(gpa);
         renderer.area(&screen).fit(&vp);
         try renderer.draw(frame.allocator(), testWindow(&screen), &view, &vp, "notes", null, .{});
         const expected: vaxis.Color = if (solid) .{ .rgb = .{ 0x1a, 0x1b, 0x26 } } else .default;
@@ -1966,7 +1980,6 @@ test "search paints overlapping matches crossing both viewport edges without cov
     var frame = std.heap.ArenaAllocator.init(gpa);
     defer frame.deinit();
     var renderer = Renderer.init(&fie.theme.night, .rgb);
-    defer renderer.deinit(gpa);
     renderer.area(&screen).fit(&vp);
     buf.setAnchor(vp.anchor, 8);
     try view.handle(.char('*'), .{});
@@ -2009,7 +2022,6 @@ test "hybrid gutter counts document lines in insert mode, even on a continuation
     var frame = std.heap.ArenaAllocator.init(gpa);
     defer frame.deinit();
     var renderer = Renderer.init(&fie.theme.night, .rgb);
-    defer renderer.deinit(gpa);
     renderer.area(&screen).fit(&vp);
     try renderer.draw(frame.allocator(), testWindow(&screen), &view, &vp, "a", null, .{});
     for ([_][]const u8{ "2", "1", "3", "↪", "1" }, 0..) |number, row| {
@@ -2053,7 +2065,6 @@ test "wide and tab cursors, marks, selection styling and control bytes" {
     var frame = std.heap.ArenaAllocator.init(gpa);
     defer frame.deinit();
     var renderer = Renderer.init(&fie.theme.night, .rgb);
-    defer renderer.deinit(gpa);
     renderer.area(&screen).fit(&vp);
     try renderer.draw(frame.allocator(), testWindow(&screen), &view, &vp, "\x1b[2J", null, .{});
     const cells = screenRow(&screen, 0)[4..];
@@ -2090,7 +2101,6 @@ test "leading combining marks join the following character and show the cursor" 
     var frame = std.heap.ArenaAllocator.init(gpa);
     defer frame.deinit();
     var renderer = Renderer.init(&fie.theme.night, .rgb);
-    defer renderer.deinit(gpa);
     renderer.numbers = .none;
     renderer.area(&screen).fit(&vp);
     try renderer.draw(frame.allocator(), testWindow(&screen), &view, &vp, "a", null, .{});
@@ -2128,7 +2138,6 @@ test "combining-only line renders its marks and keeps the cursor visible" {
     var frame = std.heap.ArenaAllocator.init(gpa);
     defer frame.deinit();
     var renderer = Renderer.init(&fie.theme.night, .rgb);
-    defer renderer.deinit(gpa);
     renderer.numbers = .none;
     renderer.area(&screen).fit(&vp);
     try renderer.draw(frame.allocator(), testWindow(&screen), &view, &vp, "a", null, .{});
@@ -2180,7 +2189,6 @@ test "small screens prioritize a text row and the active prompt over status" {
     var frame = std.heap.ArenaAllocator.init(gpa);
     defer frame.deinit();
     var renderer = Renderer.init(&fie.theme.night, .rgb);
-    defer renderer.deinit(gpa);
     for (0..5) |size| {
         var screen = try vaxis.Screen.init(gpa, .{ .cols = @intCast(size), .rows = @intCast(size), .x_pixel = 0, .y_pixel = 0 });
         defer screen.deinit(gpa);
