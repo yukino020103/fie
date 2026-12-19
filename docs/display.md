@@ -95,8 +95,14 @@ The implementation and tests live together in
 
 ## Terminal backend
 
-The executable uses the low-level [Vaxis](https://github.com/rockorager/libvaxis)
-library pinned in `build.zig.zon`. The `fie` library does not import Vaxis.
+The executable uses the low-level API of the [Vaxis fork](https://github.com/yukino020103/libvaxis)
+pinned in [build.zig.zon](../build.zig.zon). For a single normal-mode
+cursor moving in an unchanged viewport, fie still paints the full grid.
+It asks Vaxis to compare the gutter, all visible rows of the old and new
+cursor lines, and the two bottom rows. Edits, scrolling, resizing, search,
+pickers and larger selections use ordinary full comparison.
+
+The `fie` library does not import Vaxis.
 The [application](../src/tui/app.zig) opens the file before taking over the
 terminal, dispatches events and reveals the cursor before drawing.
 

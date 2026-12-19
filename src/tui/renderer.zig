@@ -86,6 +86,8 @@ pub const Display = struct {
 pub const Renderer = struct {
     numbers: LineNumbers = .hybrid,
     styles: Theme,
+    /// All visible rows of the focused logical line in the last paint.
+    focused_rows: ?struct { first: u16, last: u16 } = null,
 
     pub fn init(source: *const fie.theme.Theme, depth: theme.Depth) Renderer {
         return .{ .styles = Theme.init(source, depth) };
@@ -201,12 +203,18 @@ pub const Renderer = struct {
             }
         }
         var syntax: SyntaxScan = .{ .styles = styles, .spans = spans };
+        self.focused_rows = null;
         for (0..region.height) |y| {
             const cells = windowRow(region, y);
             @memset(cells, .{ .style = styles.role(.text) });
             if (y >= rows.len) continue;
             const row = rows[y];
             const focused = row.line == line;
+            if (focused) {
+                if (self.focused_rows) |*band| {
+                    band.last = @intCast(y);
+                } else self.focused_rows = .{ .first = @intCast(y), .last = @intCast(y) };
+            }
             if (gutter > 0) {
                 // A standalone document has no cursor to count from.
                 const relative = self.numbers == .relative or (self.numbers == .hybrid and !focused);

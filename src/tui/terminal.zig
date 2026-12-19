@@ -714,6 +714,10 @@ pub const Terminal = struct {
     pub fn present(self: *Terminal) !void {
         try self.vx.render(self.tty.writer());
     }
+
+    pub fn presentDamaged(self: *Terminal, damage: []const vaxis.Vaxis.Damage) !void {
+        try self.vx.renderDamaged(self.tty.writer(), damage);
+    }
 };
 
 /// Vaxis replaces a shift-only ASCII CSI u key's alternate and text with an

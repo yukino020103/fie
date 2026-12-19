@@ -59,6 +59,56 @@ fn onHangup(_: std.posix.SIG) callconv(.c) void {
     hangup_requested.store(true, .monotonic);
 }
 
+const vaxis = @import("vaxis");
+const Damage = vaxis.Vaxis.Damage;
+
+// A value-only description: nothing borrowed from the previous frame arena.
+const CursorFrame = struct {
+    id: fie.editor.ViewId,
+    version: u64,
+    cursor: usize,
+    anchor: usize,
+    width: u16,
+    height: u16,
+    gutter: u16,
+    tab_width: u8,
+    line: Damage,
+
+    fn capture(editor: *fie.editor.Editor, viewport: *const Viewport, renderer: *const Renderer, width: u16) ?CursorFrame {
+        const band = renderer.focused_rows orelse return null;
+        const id = editor.focused.?;
+        const view = editor.view(id);
+        const buf = view.buffer;
+        const set = view.selectionSet().items.items;
+        if (view.mode != .normal or view.show_matches or set.len != 1) return null;
+        const range = set[0].range();
+        if (range.end != (buf.document.nextBoundary(range.start) catch unreachable)) return null;
+        return .{
+            .id = id,
+            .version = buf.document.version,
+            .cursor = range.start,
+            .anchor = buf.anchor(viewport.anchor),
+            .width = width,
+            .height = @intCast(viewport.height),
+            .gutter = @intCast(width - viewport.width),
+            .tab_width = buf.tab_width,
+            .line = .{ .x = 0, .y = band.first, .width = width, .height = band.last - band.first + 1 },
+        };
+    }
+
+    fn damage(self: CursorFrame, old: CursorFrame) ?[4]Damage {
+        if (self.cursor == old.cursor or self.id != old.id or self.version != old.version or self.anchor != old.anchor or
+            self.width != old.width or self.height != old.height or self.gutter != old.gutter or
+            self.tab_width != old.tab_width or self.gutter == 0) return null;
+        return .{
+            .{ .x = 0, .y = 0, .width = self.gutter, .height = self.height },
+            old.line,
+            self.line,
+            .{ .x = 0, .y = self.height, .width = self.width, .height = 2 },
+        };
+    }
+};
+
 pub fn run(process: std.process.Init, editor: *fie.editor.Editor) !void {
     var previous: std.posix.Sigaction = undefined;
     if (handle_hangup) {
@@ -94,6 +144,7 @@ pub fn run(process: std.process.Init, editor: *fie.editor.Editor) !void {
     const interval: Clock.Duration = .{ .clock = .awake, .raw = .fromMilliseconds(500) };
     var timeout: std.Io.Timeout = .none;
     var warning: ?Message = null;
+    var last_frame: ?CursorFrame = null;
     var started = Clock.Timestamp.now(process.io, .awake);
     // Checkpoint before joining picker workers or tearing down the TTY.
     errdefer recovery.flush(editor) catch {};
@@ -160,6 +211,7 @@ pub fn run(process: std.process.Init, editor: *fie.editor.Editor) !void {
         const feedback = feedbackMessage(app.message, warning);
         const picker_focus = app.focus == .picker or app.focus == .file_picker;
         const picker_frame = picker_focus and event != .resize;
+        var current: ?CursorFrame = null;
         if (!picker_frame) {
             if (screen.height >= 3 and app.bottom_only) {
                 renderer.drawBottom(screen, feedback, overlay.prompt);
@@ -171,6 +223,8 @@ pub fn run(process: std.process.Init, editor: *fie.editor.Editor) !void {
                 app.reveal();
                 const name = try Renderer.bufferName(frame.allocator(), editor, id);
                 try renderer.draw(frame.allocator(), window, editor.view(id), viewport, name, feedback, overlay);
+                if (app.focus == .document and screen.height >= 3 and screen.width > 0)
+                    current = CursorFrame.capture(editor, viewport, &renderer, screen.width);
             }
         }
         if (app.focus == .picker) {
@@ -183,6 +237,14 @@ pub fn run(process: std.process.Init, editor: *fie.editor.Editor) !void {
         if (picker_focus) {
             const failed = app.focus == .file_picker and app.focus.file_picker.failure != null;
             renderer.drawPickerNotice(screen, pickerNotice(feedback), failed);
+        }
+        const old = last_frame;
+        last_frame = current;
+        if (event == .key and current != null and old != null) {
+            if (current.?.damage(old.?)) |regions| {
+                try term.presentDamaged(&regions);
+                continue;
+            }
         }
         try term.present();
     }
@@ -708,6 +770,48 @@ fn expectFilePreviewText(app: *App, expected: []const u8) !void {
     const text = try doc.slice(.{ .start = 0, .end = doc.len() }, std.testing.allocator);
     defer std.testing.allocator.free(text);
     try std.testing.expectEqualStrings(expected, text);
+}
+
+test "cursor damage covers wrapped lines and gutter only on a stable viewport" {
+    const gpa = std.testing.allocator;
+    var editor = fie.editor.Editor.init(gpa, std.testing.io, .cwd(), &fie.keymap.default);
+    defer editor.deinit();
+    const view = editor.view(try editor.scratch());
+    try view.pasteText("abcde\nxyz\n");
+    try editor.handle(.char('g'), .{});
+    try editor.handle(.char('g'), .{});
+    var vp = try Viewport.init(view.buffer, 4, 8);
+    defer vp.deinit();
+    var screen = try vaxis.Screen.init(gpa, .{ .cols = 8, .rows = @intCast(vp.height + 2), .x_pixel = 0, .y_pixel = 0 });
+    defer screen.deinit(gpa);
+    const root: vaxis.Window = .{
+        .x_off = 0,
+        .y_off = 0,
+        .parent_x_off = 0,
+        .parent_y_off = 0,
+        .width = screen.width,
+        .height = screen.height,
+        .screen = &screen,
+    };
+    var frame = std.heap.ArenaAllocator.init(gpa);
+    defer frame.deinit();
+    var renderer = Renderer.init(&fie.theme.night, .rgb);
+    try renderer.draw(frame.allocator(), root, view, &vp, "[scratch]", null, .{});
+    const old = CursorFrame.capture(&editor, &vp, &renderer, screen.width).?;
+    try editor.handle(.char('j'), .{});
+    try renderer.draw(frame.allocator(), root, view, &vp, "[scratch]", null, .{});
+    const moved = CursorFrame.capture(&editor, &vp, &renderer, screen.width).?;
+    const regions = moved.damage(old).?;
+    try std.testing.expectEqual(4, regions[0].width);
+    try std.testing.expectEqual(2, regions[1].height);
+    try std.testing.expectEqual(2, regions[2].y);
+    try std.testing.expectEqual(8, regions[3].y);
+    vp.buffer.setAnchor(vp.anchor, 6);
+    try renderer.draw(frame.allocator(), root, view, &vp, "[scratch]", null, .{});
+    try std.testing.expect(CursorFrame.capture(&editor, &vp, &renderer, screen.width).?.damage(old) == null);
+    try editor.handle(.char('v'), .{});
+    try renderer.draw(frame.allocator(), root, view, &vp, "[scratch]", null, .{});
+    try std.testing.expect(CursorFrame.capture(&editor, &vp, &renderer, screen.width) == null);
 }
 
 test "opening a picker consumes the rest of the binding" {
