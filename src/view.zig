@@ -1440,6 +1440,43 @@ test "overlapping insert cuts remove each byte once, preserve other lines and re
     }
 }
 
+test "insert Ctrl-d erases forward by scalar and line break, stops at EOF and Ctrl-h keeps pairing" {
+    const gpa = std.testing.allocator;
+    var buffer = try Buffer.init(gpa, "日\n()x\n", null);
+    defer buffer.deinit();
+    var registers: Registers = .init(gpa);
+    defer registers.deinit();
+    var state: search.Search = .{ .gpa = gpa };
+    defer state.deinit();
+    var view = try View.init(&buffer, .point(0), &keymap.default, &registers, &state);
+    defer view.deinit();
+
+    // Ctrl-d removes 日, then the line break joining the lines, then one
+    // scalar, never a bracket pair.
+    try press(&view, "i<C-d><C-d><C-d>");
+    try expectText(&buffer, ")x\n");
+    try press(&view, "<esc>u");
+    try expectText(&buffer, "日\n()x\n");
+
+    // Ctrl-h keeps paired backspace; Ctrl-d crosses the line break and is a
+    // no-op at EOF, all in one undo step.
+    try press(&view, "llli<C-h>");
+    try expectText(&buffer, "日\nx\n");
+    try press(&view, "<C-d><C-d><C-d><esc>");
+    try expectText(&buffer, "日\n");
+    try press(&view, "u");
+    try expectText(&buffer, "日\n()x\n");
+
+    // Adjacent forward cuts from two cursors merge: 日 and its line break.
+    try press(&view, "gg");
+    try buffer.addSelection(view.selections, .point(3));
+    try press(&view, "i<C-d><esc>");
+    try expectText(&buffer, "()x\n");
+    try std.testing.expectEqual(1, view.selectionSet().items.items.len);
+    try press(&view, "u");
+    try expectText(&buffer, "日\n()x\n");
+}
+
 test "View splits an insert session where another set edits" {
     const gpa = std.testing.allocator;
     var buffer = try Buffer.init(gpa, "x-", null);

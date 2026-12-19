@@ -50,6 +50,7 @@ pub const Prompt = struct {
             .word_back => self.cursor = self.wordBoundary(false),
             .word_forward => self.cursor = self.wordBoundary(true),
             .backspace => self.erase(previous(self.text.items, self.cursor), self.cursor),
+            .delete_forward => self.erase(self.cursor, next(self.text.items, self.cursor)),
             .erase_start => self.erase(0, self.cursor),
             .erase_back => self.erase(self.wordBoundary(false), self.cursor),
             .erase_forward => self.erase(self.cursor, self.wordBoundary(true)),
@@ -129,4 +130,17 @@ test "word commands skip spaces and stop between punctuation, words and line bre
     try testing.expectEqualStrings("日_2\nend", p.text.items);
     try editKeys(&p, &.{ .ctrlChar('e'), .ctrlChar('w'), .ctrlChar('w') });
     try testing.expectEqualStrings("日_2\n", p.text.items);
+}
+
+test "Ctrl-h and Ctrl-d erase UTF-8 scalars, including line breaks, at the edges" {
+    var p: Prompt = .{ .prefix = ':' };
+    defer p.deinit(testing.allocator);
+    try p.insert(testing.allocator, "a日\né");
+    try editKeys(&p, &.{ .ctrlChar('d'), .ctrlChar('a'), .ctrlChar('h'), .ctrlChar('f') });
+    try editKeys(&p, &.{ .ctrlChar('d'), .ctrlChar('d') });
+    try testing.expectEqualStrings("aé", p.text.items);
+    try testing.expectEqual(1, p.cursor);
+    try editKeys(&p, &.{ .ctrlChar('e'), .ctrlChar('h') });
+    try testing.expectEqualStrings("a", p.text.items);
+    try testing.expectEqual(1, p.cursor);
 }

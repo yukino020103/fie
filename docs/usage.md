@@ -141,13 +141,15 @@ input. Pasting inserts at the cursor without running commands.
 | `Alt-b`, `Alt-f` | Move back or forward one word |
 | `Ctrl-w`, `Alt-d` | Delete back or forward one word |
 | `Ctrl-u` | Delete back to the start |
-| `Backspace` | Delete the preceding character, or both brackets of an empty pair in insert mode |
+| `Backspace`, `Ctrl-h` | Delete the preceding character, or both brackets of an empty pair in insert mode |
+| `Ctrl-d` | Delete the character at the cursor, including a line break in insert mode |
 | `Esc`, `Ctrl-[` | Cancel the prompt or leave insert or select mode |
 
 Word commands skip adjacent whitespace, then take one run of the same
 [character class](../src/document.zig), never crossing LF. For `foo.bar`,
 `Alt-f` stops after `foo`, then after `.`, then after `bar`. Insert-mode
 deletions act at every cursor and join the typing session's undo step.
+Both pickers accept `Ctrl-h` to edit the query, but `Ctrl-d` still pages down.
 Traditional terminals can send the same byte for `Ctrl-[` and `Esc`.
 
 ## Literal search

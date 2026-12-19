@@ -100,12 +100,14 @@ pub const SelectionTransform = union(enum) {
 pub const Erase = enum {
     word_back,
     word_forward,
+    character_forward,
     line_start,
 
     fn range(self: Erase, doc: *const Document, cursor: ByteOffset) Range {
         const target = switch (self) {
             .word_back => doc.wordBoundary(cursor, false),
             .word_forward => doc.wordBoundary(cursor, true),
+            .character_forward => doc.nextBoundary(cursor) catch unreachable,
             .line_start => (doc.lineAt(cursor) catch unreachable).start,
         };
         return .{ .start = @min(cursor, target), .end = @max(cursor, target) };
@@ -125,7 +127,7 @@ pub const Erase = enum {
             var start = last;
             while (start > 0) {
                 const cursor = left[start - 1].cursor(doc);
-                if (self != .word_forward and cursor < cut.start) break;
+                if (self != .word_forward and self != .character_forward and cursor < cut.start) break;
                 const other = self.range(doc, cursor);
                 if (other.end < cut.start or other.end == other.start) break;
                 cut.start = other.start;
