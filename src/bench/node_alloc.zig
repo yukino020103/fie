@@ -56,9 +56,15 @@ fn compare(
     std.mem.sort(i96, &pooled, {}, std.sort.asc(i96));
     const pairs = @as(f64, @floatFromInt(rounds)) * @as(f64, @floatFromInt(pairs_per_round));
     return .{
-        @as(f64, @floatFromInt(direct[SampleCount / 2])) / pairs,
-        @as(f64, @floatFromInt(pooled[SampleCount / 2])) / pairs,
+        median(&direct) / pairs,
+        median(&pooled) / pairs,
     };
+}
+
+fn median(sorted: []const i96) f64 {
+    const low = sorted[(sorted.len - 1) / 2];
+    const high = sorted[sorted.len / 2];
+    return (@as(f64, @floatFromInt(low)) + @as(f64, @floatFromInt(high))) / 2;
 }
 
 fn measureFresh(comptime backend: Backend, io: std.Io, slots: []*Node, rounds: usize) !i96 {

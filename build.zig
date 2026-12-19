@@ -175,6 +175,57 @@ pub fn build(b: *std.Build) void {
     // command itself, like this: `zig build run -- arg1 arg2 etc`
     run_cmd.addPassthruArgs();
 
+    const bench = b.step("bench", "Measure fie in a Linux PTY (-Doptimize=fast)");
+    const bench_test = b.step("bench-test", "Check the benchmark observer against fie (-Doptimize=fast)");
+    const components = b.step("bench-components", "Measure native fie components (-Doptimize=fast)");
+    if (target.result.os.tag == .linux and optimize == .fast) {
+        const runner = b.createModule(.{
+            .root_source_file = b.path("src/bench/main.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{.{ .name = "width", .module = b.createModule(.{
+                .root_source_file = b.path("src/width.zig"),
+                .target = target,
+                .optimize = optimize,
+            }) }},
+        });
+        const executable = b.addExecutable(.{ .name = "fie-bench", .root_module = runner });
+        const measure = b.addRunArtifact(executable);
+        const prebuilt = b.option([]const u8, "bench-fie", "Use an existing optimized fie executable for PTY benchmarks");
+        if (prebuilt) |path| measure.addArg(path) else measure.addArtifactArg(exe);
+        measure.addPassthruArgs();
+        measure.has_side_effects = true;
+        bench.dependOn(&measure.step);
+
+        const native = b.addExecutable(.{
+            .name = "fie-components",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("src/bench/native.zig"),
+                .target = target,
+                .optimize = optimize,
+                .imports = &.{.{ .name = "fie", .module = mod }},
+            }),
+        });
+        const run_native = b.addRunArtifact(native);
+        run_native.addPassthruArgs();
+        run_native.has_side_effects = true;
+        components.dependOn(&run_native.step);
+
+        const unit = b.addTest(.{ .root_module = runner });
+        const check = b.addRunArtifact(executable);
+        if (prebuilt) |path| check.addArg(path) else check.addArtifactArg(exe);
+        check.addArg("--check");
+        check.has_side_effects = true;
+        bench_test.dependOn(&b.addRunArtifact(unit).step);
+        bench_test.dependOn(&check.step);
+    } else {
+        const fail = b.addFail("PTY benchmarks require Linux and -Doptimize=fast");
+        bench.dependOn(&fail.step);
+        components.dependOn(&fail.step);
+        bench_test.dependOn(&fail.step);
+    }
+
     const node_alloc_bench = b.addExecutable(.{
         .name = "bench-node-alloc",
         .root_module = b.createModule(.{

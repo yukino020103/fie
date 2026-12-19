@@ -65,6 +65,8 @@ Tests live alongside the implementations linked from each guide.
 ## Planning and research
 
 - [Prioritized TODO list](TODO.md) — proposed fixes, measurements and open decisions.
+- [Performance measurement](docs/performance.md) — Linux PTY workloads,
+  revision comparisons, Vim and Helix references, and native Zig benchmarks.
 - [Modal editing across editors](docs/research/modal-editing.md) — modes,
   grammar, counts and transient states in Vim, Neovim, Helix, Kakoune and
   other editors, drawn from their own documentation.
