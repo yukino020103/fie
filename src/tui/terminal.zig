@@ -675,13 +675,18 @@ pub const Terminal = struct {
     pub fn nextEvent(self: *Terminal, timeout: std.Io.Timeout) !Event {
         if (self.borrowed) |text| self.gpa.free(text);
         self.borrowed = null;
+        // Ignored native keys must not restart a relative timeout.
+        const deadline = timeout.toDeadline(self.loop.io);
         const event: Event = while (true) {
-            switch (try self.nextInput(timeout)) {
+            switch (try self.nextInput(deadline)) {
                 .key_press => |key| {
                     const translated = self.translateOwned(key) catch {
                         break .{ .input_discarded = {} };
-                    } orelse continue;
-                    break translated;
+                    };
+                    if (translated) |input_event| break input_event;
+                    // A busy queue can keep nextInput from waiting at all.
+                    if (deadline == .deadline and deadline.deadline.untilNow(self.loop.io).raw.nanoseconds >= 0)
+                        return error.Timeout;
                 },
                 .translated => |key| break key,
                 .winsize => |size| {
@@ -712,22 +717,27 @@ pub const Terminal = struct {
 };
 
 /// Vaxis replaces a shift-only ASCII CSI u key's alternate and text with an
-/// uppercased codepoint when the sequence omits its text field. Keep the
-/// alternate key the terminal actually reported.
+/// uppercased codepoint when the sequence omits its text field, even when a
+/// leading ESC adds Alt afterward. Keep explicit text and restore the
+/// alternate the terminal actually reported, or none.
 fn restoreReportedKey(raw: []const u8, event: vaxis.Event) vaxis.Event {
     if (event != .key_press or !event.key_press.mods.shift or raw[raw.len - 1] != 'u') return event;
     var key = event.key_press;
     if (key.text == null or key.codepoint > 0x7e) return event;
     const seq = if (raw[1] == 0x1b) raw[1..] else raw;
-    if (seq[1] != '[') return event;
+    if (seq.len < 2 or seq[1] != '[') return event;
     const semi = std.mem.indexOfScalar(u8, seq, ';') orelse return event;
     // Never override explicit text from the terminal.
     if (std.mem.indexOfScalarPos(u8, seq, semi + 1, ';') != null) return event;
     var params = std.mem.splitScalar(u8, seq[2..semi], ':');
     _ = params.first();
-    const shifted = std.fmt.parseUnsigned(u21, params.next() orelse return event, 10) catch return event;
-    if (!std.unicode.utf8ValidCodepoint(shifted)) return event;
-    key.shifted_codepoint = shifted;
+    key.shifted_codepoint = null;
+    if (params.next()) |reported| {
+        const shifted: ?u21 = std.fmt.parseUnsigned(u21, reported, 10) catch null;
+        if (shifted) |cp| {
+            if (std.unicode.utf8ValidCodepoint(cp)) key.shifted_codepoint = cp;
+        }
+    }
     key.text = null;
     return .{ .key_press = key };
 }
@@ -760,6 +770,12 @@ fn translate(key: vaxis.Key) ?Event {
             }
             // Function keys are encoded in Unicode's private use area.
             if (key.codepoint >= vaxis.Key.insert and key.codepoint <= vaxis.Key.iso_level_5_shift) return null;
+            // With Ctrl or Alt, Shift on a non-letter has no safe fallback:
+            // the layout may produce a different character than the base key,
+            // so an unshifted shortcut must not run.
+            if (mods.shift and (mods.ctrl or mods.alt) and key.shifted_codepoint == null and
+                !(key.codepoint <= 0x7f and std.ascii.isAlphabetic(@intCast(key.codepoint))))
+                return null;
             // Kitty may send Alt-Shift-c as just 'c' and modifiers.
             // Dropping Shift would turn add-cursor into destructive Alt-c.
             const cp = if (mods.shift)
@@ -884,6 +900,15 @@ test "an idle input deadline leaves the queue ready for further events" {
     try std.testing.expectEqual(Event{ .background = {} }, try term.nextEvent(.none));
 }
 
+test "ignored native keys cannot extend an expired input timeout" {
+    var term: Terminal = undefined;
+    initTestTerminal(&term);
+    try term.loop.postEvent(.{ .key_press = .{ .codepoint = vaxis.Key.f1 } });
+    try term.loop.postEvent(.{ .key_press = .{ .codepoint = 'a' } });
+    try std.testing.expectError(error.Timeout, term.nextEvent(.{ .duration = .{ .clock = .awake, .raw = .fromMilliseconds(0) } }));
+    try std.testing.expectEqual(Key.char('a'), (try term.nextEvent(.none)).key);
+}
+
 test "a wake after input queue closure is harmless" {
     var term: Terminal = undefined;
     initTestTerminal(&term);
@@ -906,6 +931,22 @@ test "terminal input distinguishes shortcuts, produced characters and non-charac
     try std.testing.expectEqualStrings("e\u{301}", translate(.{ .codepoint = vaxis.Key.multicodepoint, .text = "e\u{301}" }).?.text);
     try std.testing.expect(translate(.{ .codepoint = vaxis.Key.f1 }) == null);
     try std.testing.expect(translate(.{ .codepoint = 'q', .mods = .{ .super = true } }) == null);
+}
+
+test "modified punctuation without text or alternate is unbound" {
+    // Alt-Shift-comma, Ctrl-Shift-comma and Ctrl-Shift-6 must not fall back
+    // to their unshifted shortcuts.
+    try std.testing.expect(translate(.{ .codepoint = ',', .mods = .{ .shift = true, .alt = true } }) == null);
+    try std.testing.expect(translate(.{ .codepoint = ',', .mods = .{ .ctrl = true, .shift = true } }) == null);
+    try std.testing.expect(translate(.{ .codepoint = '6', .mods = .{ .ctrl = true, .shift = true } }) == null);
+    // Explicit text or a reported alternate still resolves the key.
+    try std.testing.expectEqual(Key.altChar('<'), translate(.{ .codepoint = ',', .mods = .{ .alt = true, .shift = true }, .text = "<" }).?.key);
+    try std.testing.expectEqual(Key.altChar('<'), translate(.{ .codepoint = ',', .mods = .{ .alt = true, .shift = true }, .shifted_codepoint = '<' }).?.key);
+    // ASCII letters keep their shortcut meaning, and plain Shift still types
+    // the base key.
+    try std.testing.expectEqual(Key.altChar('C'), translate(.{ .codepoint = 'c', .mods = .{ .alt = true, .shift = true } }).?.key);
+    try std.testing.expectEqual(Key.ctrlChar('C'), translate(.{ .codepoint = 'c', .mods = .{ .ctrl = true, .shift = true } }).?.key);
+    try std.testing.expectEqual(Key.char(','), translate(.{ .codepoint = ',', .mods = .{ .shift = true } }).?.key);
 }
 
 test "translation keeps shifted punctuation and non-ASCII characters" {
@@ -1007,6 +1048,44 @@ test "Kitty shifted keys prefer explicit text, then the reported alternate" {
         Key.char('€'),
         Key.char('!'),
         Key.char('é'),
+    });
+}
+
+test "ambiguous modified punctuation is ignored and later keys arrive" {
+    const gpa = std.testing.allocator;
+    var decoder = Decoder.init(gpa, null);
+    defer decoder.deinit();
+    var sink: TestSink = .{ .gpa = gpa };
+    defer sink.deinit();
+
+    // Neither Alt-Shift-comma nor Ctrl-Shift-comma may become its unshifted
+    // shortcut. A leading ESC adds Alt after Vaxis synthesizes shift-only
+    // text and alternate codes.
+    _ = try decoder.feed("\x1b[44;4u", &sink, false);
+    _ = try decoder.feed("\x1b[44;6u", &sink, false);
+    _ = try decoder.feed("\x1b\x1b[44;2u", &sink, false);
+    _ = try decoder.feed("j", &sink, false);
+    try expectKeys(&sink, &.{Key.char('j')});
+
+    // Explicit text and alternates, letters, plain Shift and typing survive.
+    sink.keys.clearRetainingCapacity();
+    _ = try decoder.feed("\x1b[44;4;60u", &sink, false);
+    _ = try decoder.feed("\x1b[44:60;4u", &sink, false);
+    _ = try decoder.feed("\x1b\x1b[44;2;60u", &sink, false);
+    _ = try decoder.feed("\x1b\x1b[44:60;2u", &sink, false);
+    _ = try decoder.feed("\x1b\x1b[99;2u", &sink, false);
+    _ = try decoder.feed("\x1b[44;2u", &sink, false);
+    _ = try decoder.feed("\x1b[59;2u", &sink, false);
+    _ = try decoder.feed("x", &sink, false);
+    try expectKeys(&sink, &.{
+        Key.altChar('<'),
+        Key.altChar('<'),
+        Key.altChar('<'),
+        Key.altChar('<'),
+        Key.altChar('C'),
+        Key.char(','),
+        Key.char(';'),
+        Key.char('x'),
     });
 }
 

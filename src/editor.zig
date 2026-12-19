@@ -873,6 +873,91 @@ test "language highlights follow edits and undo in opened files" {
     }
 }
 
+test "language queries capture parameters, keywords, docs and commands at their boundaries" {
+    const highlight = @import("highlight.zig");
+    const Range = @import("document.zig").Range;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var editor: Editor = .init(gpa, std.testing.io, tmp.dir, &keymap.default);
+    defer editor.deinit();
+    var spans: std.ArrayList(highlight.Highlight) = .empty;
+    defer spans.deinit(gpa);
+
+    const python =
+        \\from __future__ import annotations
+        \\from pkg import name
+        \\def gen():
+        \\    yield from items
+        \\    raise ValueError() from cause
+        \\
+    ;
+    const julia =
+        \\("tuple text", function (x) x end)
+        \\"real docs"
+        \\function g() end
+        \\module M
+        \\"inner docs"
+        \\function f() end
+        \\end
+        \\function h(x)
+        \\    "local identifier text"
+        \\    x
+        \\    "local call text"
+        \\    g()
+        \\end
+        \\
+    ;
+
+    // Search in order so repeated tokens can have different captures.
+    const Token = struct { []const u8, highlight.HighlightId };
+    const Case = struct { []const u8, []const u8, []const Token };
+    for ([_]Case{
+        .{ "params.c", "void run(char **argv, int size, int values[size], int (*matrix)[4]);", &.{
+            .{ "argv", .@"variable.parameter" },
+            .{ "size", .@"variable.parameter" },
+            .{ "values", .@"variable.parameter" },
+            .{ "size", .variable },
+            .{ "matrix", .@"variable.parameter" },
+        } },
+        .{ "keywords.py", python, &.{
+            .{ "from", .@"keyword.import" },
+            .{ "from", .@"keyword.import" },
+            .{ "from", .keyword },
+            .{ "from", .@"keyword.exception" },
+        } },
+        .{ "docs.jl", julia, &.{
+            .{ "tuple text", .string },
+            .{ "real docs", .@"string.documentation" },
+            .{ "inner docs", .@"string.documentation" },
+            .{ "local identifier text", .string },
+            .{ "local call text", .string },
+        } },
+        .{ "commands.tex", "\\section{}\n\\if ab\\else\\fi\n", &.{
+            .{ "\\section", .module },
+            .{ "\\if", .@"keyword.conditional" },
+        } },
+        .{ "closure.typ", "#let identity = x => x\n", &.{
+            .{ "x", .@"variable.parameter" },
+            .{ "x", .variable },
+        } },
+    }) |case| {
+        const path, const source, const expected = case;
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = path, .data = source });
+        const buf = editor.view(try editor.open(path)).buffer;
+        var offset: usize = 0;
+        for (expected) |item| {
+            const token, const id = item;
+            errdefer std.debug.print("highlighting {s} in {s} at {d}\n", .{ token, path, offset });
+            const start = std.mem.indexOfPos(u8, source, offset, token).?;
+            const range = Range{ .start = start, .end = start + token.len };
+            try buf.highlights(range, &spans);
+            try std.testing.expectEqualSlices(highlight.Highlight, &.{.{ .range = range, .id = id }}, spans.items);
+            offset = range.end;
+        }
+    }
+}
+
 test "headless visual keys fail without falling back or leaking the count to the next motion" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

@@ -22,7 +22,10 @@ const max_pending_bytes: usize = 1 << 20;
 pub const Journal = struct {
     /// Encoded edit records for the next batch.
     delta: std.ArrayList(u8) = .empty,
-    /// Whether a checkpoint snapshot has been written at least once.
+    /// Whether the checkpoint file holds a snapshot this journal may append
+    /// batches to. Cleared when the buffer becomes clean so a later edit
+    /// writes a fresh snapshot instead of extending a retired checkpoint;
+    /// `inode` is kept for ownership checks during cleanup and replacement.
     initialized: bool = false,
     /// Set when pending edits could not be kept (memory pressure or a huge
     /// edit); the next flush rewrites the snapshot instead of appending.
@@ -31,6 +34,9 @@ pub const Journal = struct {
     disk_size: u64 = 0,
     /// Size of the base snapshot currently in the checkpoint file.
     snapshot_size: u64 = 0,
+    /// Inode of the checkpoint file this journal installed, or null before
+    /// the first snapshot. Writes refuse to follow or replace another file.
+    inode: ?std.Io.File.INode = null,
     /// Original path recorded in the base snapshot.
     original: std.ArrayList(u8) = .empty,
 
@@ -79,10 +85,13 @@ pub const Journal = struct {
     }
 
     /// Write the pending checkpoint for `doc` to `name` in `dir`. The first
-    /// flush, a forced fallback and periodic compaction atomically replace
-    /// the file with a self-contained snapshot; otherwise pending edits are
-    /// appended as one checksummed batch. `original` is the buffer's
-    /// absolute path, or empty for an unnamed buffer.
+    /// flush installs a self-contained snapshot without replacing an
+    /// existing name; a forced fallback and periodic compaction replace the
+    /// snapshot this journal installed; otherwise pending edits are appended
+    /// as one checksummed batch. `original` is the buffer's absolute path,
+    /// or empty for an unnamed buffer. A checkpoint this journal did not
+    /// install, or one replaced by another kind of file, fails with
+    /// `error.CheckpointReplaced` while leaving pending edits for a retry.
     pub fn flush(
         self: *Journal,
         gpa: Allocator,
@@ -232,8 +241,28 @@ pub fn restore(gpa: Allocator, io: std.Io, dir: std.Io.Dir, name: []const u8) !R
 
 fn writeSnapshot(self: *Journal, gpa: Allocator, io: std.Io, dir: std.Io.Dir, name: []const u8, doc: *const Document, original: []const u8) !void {
     if (original.len > max_original_bytes) return error.OriginalPathTooLong;
-    try self.original.ensureTotalCapacity(gpa, original.len);
     const text_len = doc.len();
+    const overhead = std.math.add(u64, @as(u64, snapshot_header_size), @as(u64, @intCast(original.len))) catch return error.FileTooLarge;
+    const snapshot_size = std.math.add(u64, overhead, @as(u64, @intCast(text_len))) catch return error.FileTooLarge;
+    try self.original.ensureTotalCapacity(gpa, original.len);
+
+    // A previously installed checkpoint can be replaced atomically, but
+    // only while the path still names that regular file. A missing owned
+    // checkpoint may be recreated with a non-clobbering link; anything else
+    // at the name is not ours. A normal POSIX window remains between this
+    // check and the rename.
+    var replace = false;
+    if (self.inode) |owned| {
+        const existing = dir.statFile(io, name, .{ .follow_symlinks = false }) catch |err| switch (err) {
+            error.FileNotFound => null,
+            else => return err,
+        };
+        if (existing) |stat| {
+            if (stat.kind != .file or stat.inode != owned) return error.CheckpointReplaced;
+            replace = true;
+        }
+    }
+
     var header: [snapshot_header_size]u8 = undefined;
     @memcpy(header[0..8], &snapshot_magic);
     putU32(header[8..12], format_version);
@@ -244,7 +273,7 @@ fn writeSnapshot(self: *Journal, gpa: Allocator, io: std.Io, dir: std.Io.Dir, na
     crc.update(original);
     putU32(header[24..28], 0);
 
-    var atomic = try dir.createFileAtomic(io, name, .{ .permissions = checkpointPermissions(), .replace = true });
+    var atomic = try dir.createFileAtomic(io, name, .{ .permissions = checkpointPermissions(), .replace = replace });
     defer atomic.deinit(io);
     try atomic.file.setPermissions(io, checkpointPermissions());
     var buffer: [16 * 1024]u8 = undefined;
@@ -261,10 +290,21 @@ fn writeSnapshot(self: *Journal, gpa: Allocator, io: std.Io, dir: std.Io.Dir, na
     try writer.flush();
     putU32(header[24..28], crc.final());
     try atomic.file.writePositionalAll(io, header[24..28], 24);
-    try atomic.replace(io);
+    const installed_inode = (try atomic.file.stat(io)).inode;
+    if (replace) {
+        // Writing a large snapshot may have taken a while. Check again
+        // immediately before installing it.
+        const current = try dir.statFile(io, name, .{ .follow_symlinks = false });
+        if (current.kind != .file or current.inode != self.inode.?) return error.CheckpointReplaced;
+        try atomic.replace(io);
+    } else {
+        atomic.link(io) catch |err| switch (err) {
+            error.PathAlreadyExists => return error.CheckpointReplaced,
+            else => |e| return e,
+        };
+    }
 
-    const overhead = std.math.add(u64, @as(u64, snapshot_header_size), @as(u64, @intCast(original.len))) catch return error.FileTooLarge;
-    const snapshot_size = std.math.add(u64, overhead, @as(u64, @intCast(text_len))) catch return error.FileTooLarge;
+    self.inode = installed_inode;
     self.snapshot_size = snapshot_size;
     self.disk_size = snapshot_size;
     self.initialized = true;
@@ -275,10 +315,23 @@ fn writeSnapshot(self: *Journal, gpa: Allocator, io: std.Io, dir: std.Io.Dir, na
 }
 
 fn appendBatch(self: *Journal, io: std.Io, dir: std.Io.Dir, name: []const u8, payload: []const u8) !bool {
-    const file = dir.openFile(io, name, .{ .mode = .read_write, .follow_symlinks = false, .allow_directory = false }) catch return false;
+    const owned = self.inode orelse return error.CheckpointReplaced;
+    const path_stat = dir.statFile(io, name, .{ .follow_symlinks = false }) catch |err| switch (err) {
+        error.FileNotFound => return false,
+        else => return err,
+    };
+    if (path_stat.kind != .file or path_stat.inode != owned) return error.CheckpointReplaced;
+    if (path_stat.size != self.disk_size) return false;
+
+    const file = dir.openFile(io, name, .{ .mode = .read_write, .follow_symlinks = false, .allow_directory = false }) catch |err| switch (err) {
+        error.FileNotFound => return false,
+        error.IsDir, error.SymLinkLoop => return error.CheckpointReplaced,
+        else => return err,
+    };
     defer file.close(io);
-    const stat = file.stat(io) catch return false;
-    if (stat.kind != .file or stat.size != self.disk_size) return false;
+    const stat = try file.stat(io);
+    if (stat.kind != .file or stat.inode != owned) return error.CheckpointReplaced;
+    if (stat.size != self.disk_size) return false;
 
     var header: [batch_header_size]u8 = undefined;
     @memcpy(header[0..4], &batch_magic);
@@ -367,6 +420,11 @@ const TestFiles = struct {
         const file = try self.dir.openFile(self.io, name, .{ .mode = .read_write });
         defer file.close(self.io);
         try file.writePositionalAll(self.io, bytes, offset);
+    }
+
+    fn replace(self: TestFiles, name: []const u8, bytes: []const u8) !void {
+        try self.dir.writeFile(self.io, .{ .sub_path = "replacement", .data = bytes });
+        try self.dir.rename("replacement", self.dir, name, self.io);
     }
 };
 
@@ -599,6 +657,259 @@ test "restore rejects an invalid or truncated snapshot without trusting lengths"
     try files.truncate("trunc", 0);
     try std.testing.expectError(error.InvalidJournal, restore(gpa, io, tmp.dir, "trunc"));
     try std.testing.expectError(error.FileNotFound, restore(gpa, io, tmp.dir, "missing"));
+}
+
+test "first checkpoint write refuses to clobber an existing name and retries once removed" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "journal", .data = "stranger" });
+    var doc = try Document.init("owned", gpa);
+    defer doc.deinit();
+    var journal: Journal = .{};
+    defer journal.reset(gpa);
+
+    try std.testing.expect(journal.inode == null);
+    try std.testing.expectError(error.CheckpointReplaced, journal.flush(gpa, io, tmp.dir, "journal", &doc, "/tmp/first.txt"));
+    try std.testing.expect(journal.pending());
+    try std.testing.expect(journal.inode == null);
+    try std.testing.expect(!journal.initialized);
+    const untouched = try tmp.dir.readFileAlloc(io, "journal", gpa, .unlimited);
+    defer gpa.free(untouched);
+    try std.testing.expectEqualStrings("stranger", untouched);
+
+    try tmp.dir.deleteFile(io, "journal");
+    try journal.flush(gpa, io, tmp.dir, "journal", &doc, "/tmp/first.txt");
+    try std.testing.expect(!journal.pending());
+    const stat = try tmp.dir.statFile(io, "journal", .{ .follow_symlinks = false });
+    try std.testing.expectEqual(stat.inode, journal.inode.?);
+    try expectRecovered(gpa, io, tmp.dir, "journal", "owned", "/tmp/first.txt", false);
+}
+
+test "same-size replacement fails append and keeps pending edits for retry" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const files: TestFiles = .{ .io = io, .dir = tmp.dir };
+
+    var doc = try Document.init("base", gpa);
+    defer doc.deinit();
+    var journal: Journal = .{};
+    defer journal.reset(gpa);
+    try journal.flush(gpa, io, tmp.dir, "journal", &doc, "/tmp/retry.txt");
+    const first_inode = journal.inode.?;
+
+    var tx: Transaction = .{};
+    defer tx.deinit(gpa);
+    try tx.replace(gpa, &doc, .{ .start = doc.len(), .end = doc.len() }, " more");
+    journal.record(gpa, &tx);
+    const delta_len = journal.delta.items.len;
+    try std.testing.expect(delta_len > 0);
+
+    const checkpoint_size = (try tmp.dir.statFile(io, "journal", .{ .follow_symlinks = false })).size;
+    const replacement = try gpa.alloc(u8, @intCast(checkpoint_size));
+    defer gpa.free(replacement);
+    @memset(replacement, 'x');
+    try files.replace("journal", replacement);
+
+    try std.testing.expectError(error.CheckpointReplaced, journal.flush(gpa, io, tmp.dir, "journal", &doc, "/tmp/retry.txt"));
+    try std.testing.expect(journal.pending());
+    try std.testing.expectEqual(delta_len, journal.delta.items.len);
+    try std.testing.expectEqual(first_inode, journal.inode.?);
+    const conflict = try tmp.dir.readFileAlloc(io, "journal", gpa, .unlimited);
+    defer gpa.free(conflict);
+    try std.testing.expectEqualSlices(u8, replacement, conflict);
+
+    // Removing the replacement lets the pending edit be retried and the
+    // missing owned checkpoint recreated.
+    try tmp.dir.deleteFile(io, "journal");
+    try journal.flush(gpa, io, tmp.dir, "journal", &doc, "/tmp/retry.txt");
+    try std.testing.expect(!journal.pending());
+    const recreated = try tmp.dir.statFile(io, "journal", .{ .follow_symlinks = false });
+    try std.testing.expectEqual(recreated.inode, journal.inode.?);
+    try expectRecovered(gpa, io, tmp.dir, "journal", "base more", "/tmp/retry.txt", false);
+
+    // A missing owned checkpoint with pending edits is recreated safely too.
+    tx.clear();
+    try tx.replace(gpa, &doc, .{ .start = doc.len(), .end = doc.len() }, "!");
+    journal.record(gpa, &tx);
+    try tmp.dir.deleteFile(io, "journal");
+    try journal.flush(gpa, io, tmp.dir, "journal", &doc, "/tmp/retry.txt");
+    try std.testing.expect(!journal.pending());
+    try expectRecovered(gpa, io, tmp.dir, "journal", "base more!", "/tmp/retry.txt", false);
+}
+
+test "checkpoint writes refuse symlinks and directories without following them" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "target", .data = "safe" });
+    var doc = try Document.init("base", gpa);
+    defer doc.deinit();
+    var journal: Journal = .{};
+    defer journal.reset(gpa);
+
+    if (builtin.os.tag != .windows) {
+        try tmp.dir.symLink(io, "target", "journal", .{});
+        try std.testing.expectError(error.CheckpointReplaced, journal.flush(gpa, io, tmp.dir, "journal", &doc, ""));
+        try std.testing.expect(journal.pending());
+        try std.testing.expect(journal.inode == null);
+        const target = try tmp.dir.readFileAlloc(io, "target", gpa, .unlimited);
+        defer gpa.free(target);
+        try std.testing.expectEqualStrings("safe", target);
+        try tmp.dir.deleteFile(io, "journal");
+    }
+
+    try journal.flush(gpa, io, tmp.dir, "journal", &doc, "");
+    var tx: Transaction = .{};
+    defer tx.deinit(gpa);
+    try tx.replace(gpa, &doc, .{ .start = doc.len(), .end = doc.len() }, "!");
+    journal.record(gpa, &tx);
+    try tmp.dir.deleteFile(io, "journal");
+    try tmp.dir.createDir(io, "journal", .default_dir);
+    try std.testing.expectError(error.CheckpointReplaced, journal.flush(gpa, io, tmp.dir, "journal", &doc, ""));
+    try std.testing.expect(journal.pending());
+    try tmp.dir.deleteDir(io, "journal");
+    try journal.flush(gpa, io, tmp.dir, "journal", &doc, "");
+    try expectRecovered(gpa, io, tmp.dir, "journal", "base!", "", false);
+
+    if (builtin.os.tag != .windows) {
+        tx.clear();
+        try tx.replace(gpa, &doc, .{ .start = doc.len(), .end = doc.len() }, "?");
+        journal.record(gpa, &tx);
+        try tmp.dir.deleteFile(io, "journal");
+        try tmp.dir.symLink(io, "target", "journal", .{});
+        try std.testing.expectError(error.CheckpointReplaced, journal.flush(gpa, io, tmp.dir, "journal", &doc, ""));
+        try std.testing.expect(journal.pending());
+        const target = try tmp.dir.readFileAlloc(io, "target", gpa, .unlimited);
+        defer gpa.free(target);
+        try std.testing.expectEqualStrings("safe", target);
+        try tmp.dir.deleteFile(io, "journal");
+        try journal.flush(gpa, io, tmp.dir, "journal", &doc, "");
+        try expectRecovered(gpa, io, tmp.dir, "journal", "base!?", "", false);
+    }
+}
+
+test "fallback snapshot refuses a replaced checkpoint and retries once removed" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const files: TestFiles = .{ .io = io, .dir = tmp.dir };
+
+    var doc = try Document.init("tiny", gpa);
+    defer doc.deinit();
+    var journal: Journal = .{};
+    defer journal.reset(gpa);
+    try journal.flush(gpa, io, tmp.dir, "journal", &doc, "/tmp/fallback.txt");
+    const first_inode = journal.inode.?;
+
+    const big = try gpa.alloc(u8, max_pending_bytes + 1);
+    defer gpa.free(big);
+    @memset(big, 'x');
+    var tx: Transaction = .{};
+    defer tx.deinit(gpa);
+    try tx.replace(gpa, &doc, .{ .start = doc.len(), .end = doc.len() }, big);
+    journal.record(gpa, &tx);
+    try std.testing.expect(journal.needs_snapshot);
+    try std.testing.expectEqual(@as(usize, 0), journal.delta.items.len);
+
+    try files.replace("journal", "replaced");
+    try std.testing.expectError(error.CheckpointReplaced, journal.flush(gpa, io, tmp.dir, "journal", &doc, "/tmp/fallback.txt"));
+    try std.testing.expect(journal.pending());
+    try std.testing.expect(journal.needs_snapshot);
+    try std.testing.expectEqual(first_inode, journal.inode.?);
+    const conflict = try tmp.dir.readFileAlloc(io, "journal", gpa, .unlimited);
+    defer gpa.free(conflict);
+    try std.testing.expectEqualStrings("replaced", conflict);
+
+    try tmp.dir.deleteFile(io, "journal");
+    try journal.flush(gpa, io, tmp.dir, "journal", &doc, "/tmp/fallback.txt");
+    try std.testing.expect(!journal.pending());
+    try std.testing.expect(!journal.needs_snapshot);
+    const stat = try tmp.dir.statFile(io, "journal", .{ .follow_symlinks = false });
+    try std.testing.expectEqual(stat.inode, journal.inode.?);
+    const recovered = try restore(gpa, io, tmp.dir, "journal");
+    defer recovered.deinit(gpa);
+    try std.testing.expect(!recovered.truncated);
+    try std.testing.expectEqualStrings("/tmp/fallback.txt", recovered.original);
+    try std.testing.expectEqual(doc.len(), recovered.text.len);
+    try std.testing.expectEqualStrings("tiny", recovered.text[0..4]);
+    try std.testing.expectEqualSlices(u8, big, recovered.text[4..]);
+}
+
+test "compaction refuses a replaced checkpoint and retries once removed" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const files: TestFiles = .{ .io = io, .dir = tmp.dir };
+
+    const region_len: usize = 16 * 1024;
+    const initial = try gpa.alloc(u8, region_len);
+    defer gpa.free(initial);
+    @memset(initial, 'a');
+    var doc = try Document.init(initial, gpa);
+    defer doc.deinit();
+    var journal: Journal = .{};
+    defer journal.reset(gpa);
+    try journal.flush(gpa, io, tmp.dir, "journal", &doc, "/tmp/compact.txt");
+    const first_inode = journal.inode.?;
+    const initial_size = try files.size("journal");
+
+    const replacement = try gpa.alloc(u8, region_len);
+    defer gpa.free(replacement);
+    var tx: Transaction = .{};
+    defer tx.deinit(gpa);
+    for (0..4) |round| {
+        @memset(replacement, @as(u8, 'a') + @as(u8, @intCast(round + 1)));
+        for (0..16) |_| {
+            tx.clear();
+            try tx.replace(gpa, &doc, .{ .start = 0, .end = region_len }, replacement);
+            journal.record(gpa, &tx);
+        }
+        if (round == 3) {
+            const conflict = try gpa.alloc(u8, @intCast(initial_size));
+            defer gpa.free(conflict);
+            @memset(conflict, 'z');
+            try files.replace("journal", conflict);
+            try std.testing.expect(journal.delta.items.len > 0);
+            try std.testing.expectError(error.CheckpointReplaced, journal.flush(gpa, io, tmp.dir, "journal", &doc, "/tmp/compact.txt"));
+            try std.testing.expect(journal.pending());
+            try std.testing.expect(journal.delta.items.len > 0);
+            try std.testing.expectEqual(first_inode, journal.inode.?);
+            const kept = try tmp.dir.readFileAlloc(io, "journal", gpa, .unlimited);
+            defer gpa.free(kept);
+            try std.testing.expectEqualSlices(u8, conflict, kept);
+            try tmp.dir.deleteFile(io, "journal");
+        }
+        try journal.flush(gpa, io, tmp.dir, "journal", &doc, "/tmp/compact.txt");
+    }
+
+    const compacted = try tmp.dir.statFile(io, "journal", .{ .follow_symlinks = false });
+    try std.testing.expect(compacted.size < 64 * 1024);
+    try std.testing.expectEqual(compacted.inode, journal.inode.?);
+    const expected = try doc.slice(.{ .start = 0, .end = doc.len() }, gpa);
+    defer gpa.free(expected);
+    try expectRecovered(gpa, io, tmp.dir, "journal", expected, "/tmp/compact.txt", false);
+
+    // Appending keeps the inode installed by the compacting snapshot.
+    @memset(replacement, 'z');
+    tx.clear();
+    try tx.replace(gpa, &doc, .{ .start = 0, .end = 16 }, replacement[0..16]);
+    journal.record(gpa, &tx);
+    try journal.flush(gpa, io, tmp.dir, "journal", &doc, "/tmp/compact.txt");
+    const appended = try tmp.dir.statFile(io, "journal", .{ .follow_symlinks = false });
+    try std.testing.expect(appended.size > compacted.size);
+    try std.testing.expectEqual(compacted.inode, journal.inode.?);
+    const after = try doc.slice(.{ .start = 0, .end = doc.len() }, gpa);
+    defer gpa.free(after);
+    try expectRecovered(gpa, io, tmp.dir, "journal", after, "/tmp/compact.txt", false);
 }
 
 test "compaction atomically rewrites the checkpoint and restore continues" {

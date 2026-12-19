@@ -222,7 +222,9 @@
 
 ; Sectioning
 (title_declaration
-  command: _ @module
+  command: _ @module)
+
+(title_declaration
   text: (curly_group
     (_) @markup.heading.1))
 
@@ -231,12 +233,16 @@
     (_) @markup.heading.1))
 
 (author_declaration
-  command: _ @module
+  command: _ @module)
+
+(author_declaration
   authors: (curly_group_author_list
     (author) @markup.heading.1))
 
 (part
-  command: _ @module
+  command: _ @module)
+
+(part
   text: (curly_group
     (_) @markup.heading.2))
 
@@ -245,7 +251,9 @@
     (_) @markup.heading.2))
 
 (chapter
-  command: _ @module
+  command: _ @module)
+
+(chapter
   text: (curly_group
     (_) @markup.heading.2))
 
@@ -254,7 +262,9 @@
     (_) @markup.heading.2))
 
 (section
-  command: _ @module
+  command: _ @module)
+
+(section
   text: (curly_group
     (_) @markup.heading.3))
 
@@ -263,7 +273,9 @@
     (_) @markup.heading.3))
 
 (subsection
-  command: _ @module
+  command: _ @module)
+
+(subsection
   text: (curly_group
     (_) @markup.heading.4))
 
@@ -272,7 +284,9 @@
     (_) @markup.heading.4))
 
 (subsubsection
-  command: _ @module
+  command: _ @module)
+
+(subsubsection
   text: (curly_group
     (_) @markup.heading.5))
 
@@ -281,7 +295,9 @@
     (_) @markup.heading.5))
 
 (paragraph
-  command: _ @module
+  command: _ @module)
+
+(paragraph
   text: (curly_group
     (_) @markup.heading.6))
 
@@ -290,7 +306,9 @@
     (_) @markup.heading.6))
 
 (subparagraph
-  command: _ @module
+  command: _ @module)
+
+(subparagraph
   text: (curly_group
     (_) @markup.heading.6))
 
@@ -329,7 +347,7 @@
 ; TeX conditionals
 ((generic_command
   command: (command_name) @keyword.conditional)
-  (#lua-match? @keyword.conditional "^\\if[a-zA-Z@]+$"))
+  (#lua-match? @keyword.conditional "^\\if[a-zA-Z@]*$"))
 
 ((generic_command
   command: (command_name) @keyword.conditional)

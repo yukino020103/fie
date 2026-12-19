@@ -520,9 +520,19 @@ pub const Buffer = struct {
         writer.interface.flush() catch return writer.err orelse error.WriteFailed;
     }
 
-    fn markSaved(self: *Buffer) void {
-        if (self.recovery_due) |due| due.* = .cleanup;
+    /// Mark the document clean after a save, reload or undo/redo to the
+    /// saved state, and retire any checkpoint immediately. Clearing
+    /// `initialized` forces edits made before cleanup to write a fresh
+    /// snapshot instead of appending to the retired one; `inode` stays so
+    /// cleanup and replacement still check ownership.
+    fn markClean(self: *Buffer) void {
         self.document.markSaved();
+        if (self.recovery_due) |due| due.* = .cleanup;
+        self.journal.initialized = false;
+    }
+
+    fn markSaved(self: *Buffer) void {
+        self.markClean();
         self.history.saved = self.history.position;
         // Growing the entry the text was saved at would make undoing back
         // to it wrong; the next edit starts a new one.
@@ -762,10 +772,7 @@ pub const Buffer = struct {
             .undo => self.history.position -= 1,
             .redo => self.history.position += 1,
         }
-        if (self.history.saved == self.history.position) {
-            self.document.markSaved();
-            if (self.recovery_due) |due| due.* = .cleanup;
-        }
+        if (self.history.saved == self.history.position) self.markClean();
     }
 
     /// Make every open step's next edit start a new history entry.

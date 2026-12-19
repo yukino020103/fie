@@ -350,6 +350,7 @@ pub const TextTransform = struct {
             selections.widenAndMerge(doc);
         }
         var limit: ByteOffset = std.math.maxInt(ByteOffset);
+        var removed_at_limit: ?u8 = null;
         while (next > 0) {
             const index = next - 1;
             const own = items[index];
@@ -357,7 +358,7 @@ pub const TextTransform = struct {
             var text = self.text.at(index);
             const target: ?ByteOffset = switch (self.typing) {
                 .literal => null,
-                .bracket => pairAt(doc, &range, &text, limit),
+                .bracket => pairAt(doc, &range, &text, limit, &removed_at_limit),
                 // A split starts with LF. A second LF follows the inner indent.
                 .newline => if (std.mem.indexOfScalarPos(u8, text, 1, '\n')) |at| range.start + at else null,
             };
@@ -411,9 +412,12 @@ pub const TextTransform = struct {
                             }
                         }
                         // Keep a backward selection's far end or an append
-                        // selection's start. Only a point can sit at EOF.
+                        // selection's start. Widen a collapsed pair backward
+                        // so merging at the cut doesn't flip the cursor.
                         if (own.head < own.anchor and placed.anchor > at) {
                             placed.head = at;
+                        } else if (own.head < own.anchor and self.address == .character_before_cursor) {
+                            placed = .{ .anchor = doc.nextBoundary(at) catch unreachable, .head = at };
                         } else if (placed.anchor < range.start and at < doc.len()) {
                             placed.head = doc.nextBoundary(at) catch unreachable;
                         } else {
@@ -505,13 +509,24 @@ pub fn betweenPair(doc: *const Document, at: usize) bool {
 
 /// Resolve a bracket key against the untouched text before `limit`. Return
 /// a cursor position only when ordinary typing placement would be wrong.
-fn pairAt(doc: *const Document, range: *Range, text: *[]const u8, limit: ByteOffset) ?ByteOffset {
+fn pairAt(doc: *const Document, range: *Range, text: *[]const u8, limit: ByteOffset, removed_at_limit: *?u8) ?ByteOffset {
     const at = range.end;
+    // Keep the first original byte of each replacement for the cursor
+    // to the left, even when different cursors type different text.
+    const neighbour = removed_at_limit.*;
+    const removed = if (range.start < at) doc.rope.byteAt(range.start) else null;
+    removed_at_limit.* = removed;
     if (text.*.len == 0) {
-        // Backspace. A cursor just to the right may already have removed
-        // our block character. Never take its replacement for a closer.
-        if (at == limit) return range.start;
-        if (!betweenPair(doc, at)) return null;
+        const first = removed orelse return null;
+        // The neighbour needs the first byte, but a pair straddles the
+        // end of the cut. Reuse the byte for single-byte Backspace.
+        const left = if (at - range.start == 1) first else doc.rope.byteAt(at - 1);
+        const brackets = bracketText(left) orelse return null;
+        if (brackets.len != 2) return null;
+        // At `limit` the neighbour already removed our block character.
+        // Match the original closer, but don't delete its replacement.
+        if (at == limit) return if (neighbour == brackets[1]) range.start else null;
+        if (at == doc.len() or doc.rope.byteAt(at) != brackets[1]) return null;
         range.end += 1;
         return range.start;
     }
@@ -1263,6 +1278,56 @@ test "select_last selects the last scalar of inserted text" {
     try expectSelections(own, &.{.{ .anchor = 6, .head = 2 }}, 0);
 }
 
+test "an empty bracket value at EOF leaves that cursor after the other edits" {
+    const gpa = std.testing.allocator;
+    var doc = try Document.init(" a", gpa);
+    defer doc.deinit();
+    var own = try Selections.init(gpa, &doc, .point(0));
+    defer own.deinit(gpa);
+    try own.add(gpa, &doc, .point(doc.len()));
+    var tx: Transaction = .{};
+    defer tx.deinit(gpa);
+
+    var edit = TextTransform.typeBracket('(').?;
+    edit.text = .{ .each = &.{ "()", "" } };
+    try edit.apply(gpa, &doc, &own, &tx);
+    try expectText(&doc, "() a");
+    try expectSelections(own, &.{ .{ .anchor = 1, .head = 2 }, .point(4) }, 1);
+}
+
+test "a bracket deletion checks the last byte of a selection, not its first" {
+    const gpa = std.testing.allocator;
+    var doc = try Document.init("(x)", gpa);
+    defer doc.deinit();
+    var own = try Selections.init(gpa, &doc, .{ .anchor = 0, .head = 2 });
+    defer own.deinit(gpa);
+    var tx: Transaction = .{};
+    defer tx.deinit(gpa);
+
+    var edit = TextTransform.backspace;
+    edit.address = .selection;
+    try edit.apply(gpa, &doc, &own, &tx);
+    try expectText(&doc, ")");
+}
+
+test "backspace matches a closer replaced by the next cursor" {
+    const gpa = std.testing.allocator;
+    var doc = try Document.init("a() ", gpa);
+    defer doc.deinit();
+    var own = try Selections.init(gpa, &doc, .{ .anchor = 0, .head = 3 });
+    defer own.deinit(gpa);
+    try own.add(gpa, &doc, .{ .anchor = 4, .head = 3 });
+    var tx: Transaction = .{};
+    defer tx.deinit(gpa);
+
+    var edit = TextTransform.backspace;
+    edit.text = .{ .each = &.{ "", "()" } };
+    try edit.apply(gpa, &doc, &own, &tx);
+    try expectText(&doc, "a() ");
+    try std.testing.expectEqual(2, own.items.items.len);
+    try std.testing.expectEqual(1, own.items.items[0].cursor(&doc));
+}
+
 test "backspace at adjacent cursors does not double-delete a pair" {
     const gpa = std.testing.allocator;
     var doc = try Document.init("())", gpa);
@@ -1279,4 +1344,47 @@ test "backspace at adjacent cursors does not double-delete a pair" {
     try expectText(&doc, ")");
     try std.testing.expectEqual(2, tx.changes.items.len);
     try expectSelections(sels, &.{.{ .anchor = 0, .head = 1 }}, 0);
+}
+
+test "backspace keeps a backward selection backward after deleting a pair" {
+    const gpa = std.testing.allocator;
+    // The cursor on 'a' deletes either 'x' or the closer itself.
+    for ([_][]const u8{ "()xabc", "()abc" }) |text| {
+        var doc = try Document.init(text, gpa);
+        defer doc.deinit();
+        var own = try Selections.init(gpa, &doc, .{ .anchor = 2, .head = 1 });
+        defer own.deinit(gpa);
+        try own.add(gpa, &doc, .{ .anchor = text.len, .head = text.len - 3 });
+        var tx: Transaction = .{};
+        defer tx.deinit(gpa);
+
+        try TextTransform.backspace.apply(gpa, &doc, &own, &tx);
+        try expectText(&doc, "abc");
+        try expectSelections(own, &.{.{ .anchor = 3, .head = 0 }}, 0);
+        tx.clear();
+        try TextTransform.typeAtCursor("X").apply(gpa, &doc, &own, &tx);
+        try expectText(&doc, "Xabc");
+    }
+}
+
+test "backspace does not steer a cursor over a non-pair deleted by its neighbour" {
+    const gpa = std.testing.allocator;
+    var doc = try Document.init("abcde", gpa);
+    defer doc.deinit();
+    // "abc" forward, its cursor on 'c', and "de" backward, its cursor on
+    // 'd': the right selection deletes 'c', the left deletes 'b'.
+    var own = try Selections.init(gpa, &doc, .{ .anchor = 0, .head = 3 });
+    defer own.deinit(gpa);
+    try own.add(gpa, &doc, .{ .anchor = 5, .head = 3 });
+    var tx: Transaction = .{};
+    defer tx.deinit(gpa);
+
+    try TextTransform.backspace.apply(gpa, &doc, &own, &tx);
+    try expectText(&doc, "ade");
+    // 'c' did not complete a pair with 'b', so the left selection keeps its
+    // cursor on 'a' and stays apart from the backward selection on "de".
+    try expectSelections(own, &.{
+        .{ .anchor = 0, .head = 1 },
+        .{ .anchor = 3, .head = 1 },
+    }, 1);
 }

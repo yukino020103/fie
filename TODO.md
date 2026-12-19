@@ -1,7 +1,8 @@
 # fie TODO
 
-Proposed order, highest priority first. Items marked **Measure**, **Verify** or
-**Decide** are open questions, not commitments to change existing behavior.
+Proposed order, highest priority first. Unchecked items marked **Measure**,
+**Verify** or **Decide** are open questions, not commitments to change existing
+behavior.
 
 ## 1. Protect files from unintended writes
 

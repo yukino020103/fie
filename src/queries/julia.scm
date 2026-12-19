@@ -349,7 +349,25 @@
 (prefixed_command_literal
   prefix: (identifier) @function.macro) @string.special
 
-((string_literal) @string.documentation
+; A documentation string is a direct statement in a source file or block,
+; not a child of a tuple, argument list or other expression.
+(source_file
+  (string_literal) @string.documentation
+  .
+  [
+    (abstract_definition)
+    (assignment)
+    (call_expression)
+    (const_statement)
+    (function_definition)
+    (identifier)
+    (macro_definition)
+    (module_definition)
+    (struct_definition)
+  ])
+
+(block
+  (string_literal) @string.documentation
   .
   [
     (abstract_definition)
@@ -359,14 +377,6 @@
     (macro_definition)
     (module_definition)
     (struct_definition)
-  ])
-
-(source_file
-  (string_literal) @string.documentation
-  .
-  [
-    (identifier)
-    (call_expression)
   ])
 
 [

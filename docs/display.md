@@ -113,7 +113,11 @@ terminal, dispatches events and reveals the cursor before drawing.
 - Shifted punctuation and non-ASCII keys use the text reported by the
   terminal, then the shifted key if available. Without either, fie
   cannot infer a keyboard layout. For example, Shift and `;` without a
-  reported alternate need not mean `:`.
+  reported alternate need not mean `:`, and plain Shift still types the
+  base key (uppercase for ASCII letters). With Ctrl or Alt, shifted
+  punctuation without reported text or an alternate is ignored rather
+  than running the unshifted shortcut; shifted ASCII letters keep their
+  shortcut.
 - On POSIX a bracketed paste reaches the application as one event however
   it was split: Vaxis hands over a paste longer than its 16 MiB
   `paste_limit` in pieces, and the [decoder](../src/tui/terminal.zig)
@@ -146,9 +150,12 @@ terminal, dispatches events and reveals the cursor before drawing.
   UTF-8 in ground input becomes U+FFFD (typed in insert mode, unbound in
   normal mode), not a discard. Windows console input arrives as key
   records, not bytes, so these byte-level rules apply only on POSIX.
-- A transient read error waits 50 ms and retries. On POSIX the editor
-  ignores `SIGHUP` so the terminal disconnect reaches the reader and the
-  application can attempt a [final checkpoint](buffers.md#recovery)
-  before exiting with `TerminalDisconnected`.
+- A transient read error waits 50 ms and retries. On POSIX `SIGHUP`
+  requests an abnormal exit and a [final checkpoint](buffers.md#recovery),
+  including a standalone `SIGHUP` with the terminal still connected. An
+  idle editor checks for it within 500 ms while waiting for input. A
+  terminal disconnect still exits through the reader's normal error path.
+- Input rejection notices and errors take priority over recovery
+  warnings; a recovery warning shows only when neither is displayed.
 - Keep the terminal in place from `init` through `deinit`. Deinitializing
   stops input, leaves the alternate screen and restores terminal settings.

@@ -5,13 +5,19 @@
 ((identifier) @constant
   (#lua-match? @constant "^[A-Z][A-Z0-9_]*$"))
 
-; Parameters
+; Follow declarator fields, not array sizes, through common pointer and
+; array combinations. Parentheses in e.g. int (*matrix)[n] have no field.
 (parameter_declaration
-  declarator: (identifier) @variable.parameter)
-
-(parameter_declaration
-  declarator: (pointer_declarator
-    declarator: (identifier) @variable.parameter))
+  declarator: [
+    (identifier) @variable.parameter
+    (_ declarator: (identifier) @variable.parameter)
+    (_ declarator: (_ declarator: (identifier) @variable.parameter))
+    (_ declarator: (_ declarator: (_ declarator: (identifier) @variable.parameter)))
+    (parenthesized_declarator (identifier) @variable.parameter)
+    (parenthesized_declarator (_ declarator: (identifier) @variable.parameter))
+    (_ declarator: (parenthesized_declarator
+      (_ declarator: (identifier) @variable.parameter)))
+  ])
 
 (preproc_params
   (identifier) @variable.parameter)

@@ -55,15 +55,6 @@ pub fn main(init: std.process.Init) !u8 {
     }
     if (editor.focused == null) _ = try editor.scratch();
     editor.focusFirst();
-    // TTY hangup also ends the read. Let that error unwind the event
-    // loop and checkpoint recent edits instead of dying on SIGHUP.
-    if (@import("builtin").os.tag != .windows and std.posix.Sigaction != void) {
-        std.posix.sigaction(.HUP, &.{
-            .handler = .{ .handler = std.posix.SIG.IGN },
-            .mask = std.posix.sigemptyset(),
-            .flags = 0,
-        }, null);
-    }
     app.run(init, &editor) catch |err| {
         std.debug.print("fie: {s}\n", .{@errorName(err)});
         return 1;

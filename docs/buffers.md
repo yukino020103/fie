@@ -183,7 +183,8 @@ thread. The first edit schedules a 500 ms deadline that later keys don't
 postpone. Handled terminal or redraw failures trigger a final attempt.
 An abrupt process exit leaves only previously written data. This is not
 a power-loss guarantee. Saving, undoing back to the saved state or
-discarding a buffer retires its checkpoint.
+discarding a buffer retires its checkpoint. A failed active flush leaves
+the edits in the editor and is reported so the editor warns and retries.
 
 Each [journal](../src/journal.zig) starts with an atomic snapshot, then
 appends checksummed batches of replacements in application order. Replay
@@ -191,7 +192,19 @@ stops at a torn or checksum-damaged tail. Edits are captured independently
 of undo entries, including applied parts of failed edits. A pending batch
 over 1 MiB or an allocation failure triggers a fresh snapshot instead.
 The journal compacts when appends would exceed the larger of the current
-document size and 1 MiB. See [recovery commands](usage.md#recovering-unsaved-text).
+document size and 1 MiB.
+
+A journal records the inode of the checkpoint it installed, and the
+session records each installed checkpoint's inode separately from the
+buffer. Before appending, replacing or removing a checkpoint, and before
+removing the session directory, fie checks that the entry has the
+expected inode and kind without following symlinks. An entry with another
+inode or kind fails with `CheckpointReplaced` and is left untouched. A
+missing checkpoint may be recreated, but creation does not overwrite a
+name that appears in the meantime. A filesystem can reuse a deleted
+inode, and POSIX checks are separate from creation, rename and unlink.
+A replacement in those gaps can go unnoticed. See
+[recovery commands](usage.md#recovering-unsaved-text).
 
 ## Registers
 

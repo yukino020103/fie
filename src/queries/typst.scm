@@ -121,6 +121,7 @@
 (code_block body: (identifier) @variable)
 (parenthesized_expression expression: (identifier) @variable)
 (let_binding value: (identifier) @variable)
+(closure body: (identifier) @variable)
 (named_parameter default: (identifier) @variable)
 (named_argument value: (identifier) @variable)
 (spread value: (identifier) @variable)

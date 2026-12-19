@@ -173,6 +173,23 @@ const Work = struct {
     }
 };
 
+/// Return where a scalar crossing `end` starts, when its lead lies in the last
+/// three bytes of the prefix and the lookahead completes a valid scalar. A
+/// stray continuation byte after a complete prefix scalar is not a crossing
+/// scalar and must not invalidate the prefix.
+fn crossingScalarStart(bytes: []const u8, end: usize) ?usize {
+    var back: usize = 0;
+    while (back < 3 and back < end) : (back += 1) {
+        const start = end - 1 - back;
+        const len = std.unicode.utf8ByteSequenceLength(bytes[start]) catch continue;
+        if (start + len <= end) continue;
+        if (start + len > bytes.len) continue;
+        _ = std.unicode.utf8Decode(bytes[start..][0..len]) catch continue;
+        return start;
+    }
+    return null;
+}
+
 fn readSnapshot(gpa: Allocator, io: Io, identity: []const u8) !Snapshot {
     const opened = try file.openRegular(io, Io.Dir.cwd(), identity);
     defer opened.file.close(io);
@@ -181,23 +198,19 @@ fn readSnapshot(gpa: Allocator, io: Io, identity: []const u8) !Snapshot {
     // Look ahead only far enough to validate a scalar crossing the limit.
     var bytes: [max_bytes + 3]u8 = undefined;
     const n = try opened.file.readPositionalAll(io, &bytes, 0);
-    var end = @min(n, max_bytes);
+    const prefix_len = @min(n, max_bytes);
+    // Check exactly the first min(n, 64 KiB) for a NUL byte before any UTF-8
+    // boundary adjustment moves the end of the prefix.
+    if (std.mem.indexOfScalar(u8, bytes[0..prefix_len], 0) != null) return error.BinaryFile;
+    var end: usize = prefix_len;
     if (n > max_bytes) {
         if (bytes[end - 1] == '\r' and bytes[end] == '\n') {
             end -= 1;
         } else if (bytes[end] & 0xc0 == 0x80) {
-            var start = end;
-            while (end - start < 3 and bytes[start] & 0xc0 == 0x80) start -= 1;
-            const len = std.unicode.utf8ByteSequenceLength(bytes[start]) catch return error.InvalidUtf8;
-            if (start + len > end) {
-                if (start + len > n) return error.InvalidUtf8;
-                _ = std.unicode.utf8Decode(bytes[start..][0..len]) catch return error.InvalidUtf8;
-                end = start;
-            }
+            if (crossingScalarStart(bytes[0..n], end)) |start| end = start;
         }
     }
     const prefix = bytes[0..end];
-    if (std.mem.indexOfScalar(u8, prefix, 0) != null) return error.BinaryFile;
     const text = if (file.detect(prefix) == .crlf) file.stripCr(prefix) else prefix;
     return .{ .stamp = stamp, .doc = try Document.init(text, gpa), .truncated = n > max_bytes };
 }
@@ -760,6 +773,31 @@ test "preview checks for a NUL byte only inside the first 64 KiB" {
     try writeAt(tmp.dir, &bytes, 110);
     const prefix = try progress.select(&preview, &editor, "foo");
     try testing.expect(prefix == .binary);
+}
+
+test "preview accepts a scalar ending at the 64 KiB boundary before a stray continuation" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var editor: Editor = .init(testing.allocator, testing.io, tmp.dir, &keymap.default);
+    defer editor.deinit();
+    var progress: Progress = .{};
+    var preview: Preview = undefined;
+    try preview.start(testing.allocator, testing.io, tmp.dir, progress.notify());
+    defer preview.deinit();
+
+    var bytes: [max_bytes + 1]u8 = @splat('x');
+    @memcpy(bytes[max_bytes - 4 .. max_bytes], "𝄞");
+    bytes[max_bytes] = 0x80;
+    try writeAt(tmp.dir, &bytes, 100);
+    const valid = try progress.select(&preview, &editor, "foo");
+    try testing.expect(valid == .document);
+    try testing.expect(valid.document.truncated);
+    try expectText(valid, bytes[0..max_bytes]);
+
+    bytes[max_bytes - 5] = 0;
+    try writeAt(tmp.dir, &bytes, 110);
+    const binary = try progress.select(&preview, &editor, "foo");
+    try testing.expect(binary == .binary);
 }
 
 test "preview truncates at a whole UTF-8 character, not an exact fit or a partial CRLF" {

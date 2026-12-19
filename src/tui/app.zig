@@ -50,7 +50,27 @@ fn wakeTerminal(ptr: *anyopaque) void {
     term.wake();
 }
 
+const handle_hangup = @import("builtin").os.tag != .windows and std.posix.Sigaction != void;
+var hangup_requested = std.atomic.Value(bool).init(false);
+
+// A signal can interrupt a thread holding the input queue lock. Leave
+// shutdown and the final checkpoint to the application loop.
+fn onHangup(_: std.posix.SIG) callconv(.c) void {
+    hangup_requested.store(true, .monotonic);
+}
+
 pub fn run(process: std.process.Init, editor: *fie.editor.Editor) !void {
+    var previous: std.posix.Sigaction = undefined;
+    if (handle_hangup) {
+        hangup_requested.store(false, .monotonic);
+        std.posix.sigaction(.HUP, &.{
+            .handler = .{ .handler = onHangup },
+            .mask = std.posix.sigemptyset(),
+            .flags = 0,
+        }, &previous);
+    }
+    defer if (handle_hangup) std.posix.sigaction(.HUP, &previous, null);
+
     var recovery = fie.recovery.Session.init(process.gpa, process.io, process.environ_map);
     var clean_exit = false;
     defer recovery.finish(editor, clean_exit);
@@ -79,6 +99,7 @@ pub fn run(process: std.process.Init, editor: *fie.editor.Editor) !void {
     // Checkpoint before joining picker workers or tearing down the TTY.
     errdefer recovery.flush(editor) catch {};
     while (true) {
+        if (handle_hangup and hangup_requested.load(.monotonic)) return error.TerminalDisconnected;
         switch (editor.recovery_due) {
             .idle => {},
             .changed => if (timeout == .none) {
@@ -96,8 +117,9 @@ pub fn run(process: std.process.Init, editor: *fie.editor.Editor) !void {
                 timeout = .{ .deadline = .fromNow(process.io, interval) };
             };
             const late = Clock.Timestamp.now(process.io, .awake).compare(.gt, due.addDuration(interval));
-            // A checkpoint is not interactive input. Never replace a
-            // command error, and restore normal feedback after a retry.
+            // A checkpoint is not interactive input. Interactive notices and
+            // errors outrank recovery warnings; restore normal feedback after
+            // a retry.
             const was_warned = warning != null;
             warning = if (timeout != .none)
                 .{ .notice = "Recovery write failed. Save your work; retrying." }
@@ -106,15 +128,19 @@ pub fn run(process: std.process.Init, editor: *fie.editor.Editor) !void {
             else
                 null;
             if (warning == null and !was_warned) continue;
-            if (app.message != null and app.message.? == .err) continue;
+            if (interactiveMessage(app.message)) continue;
+            const feedback = warning orelse app.message;
             const screen = term.window().screen;
             if (app.focus == .picker or app.focus == .file_picker) {
                 const failed = app.focus == .file_picker and app.focus.file_picker.failure != null;
-                renderer.drawPickerNotice(screen, warning, failed);
-            } else renderer.drawBottom(screen, warning orelse app.message, app.overlay().prompt);
+                renderer.drawPickerNotice(screen, pickerNotice(feedback), failed);
+            } else renderer.drawBottom(screen, feedback, app.overlay().prompt);
             try term.present();
         }
-        const event = term.nextEvent(timeout) catch |err| switch (err) {
+        // A standalone SIGHUP need not close the TTY. Bound an otherwise
+        // indefinite input wait without scheduling any idle checkpoint.
+        const wait: std.Io.Timeout = if (handle_hangup and timeout == .none) .{ .duration = interval } else timeout;
+        const event = term.nextEvent(wait) catch |err| switch (err) {
             error.Timeout => continue,
             else => return err,
         };
@@ -132,7 +158,7 @@ pub fn run(process: std.process.Init, editor: *fie.editor.Editor) !void {
             return;
         }
         const overlay = app.overlay();
-        const feedback = if (app.message != null and app.message.? == .err) app.message else warning orelse app.message;
+        const feedback = feedbackMessage(app.message, warning);
         const picker_focus = app.focus == .picker or app.focus == .file_picker;
         const picker_frame = picker_focus and event != .resize;
         if (!picker_frame) {
@@ -156,12 +182,30 @@ pub fn run(process: std.process.Init, editor: *fie.editor.Editor) !void {
             try renderer.drawFilePicker(popup.allocator(), window, editor, &app.focus.file_picker, &app.prompt);
         }
         if (picker_focus) {
-            const notice = if (feedback) |message| if (message == .notice) message else null else null;
             const failed = app.focus == .file_picker and app.focus.file_picker.failure != null;
-            renderer.drawPickerNotice(screen, notice, failed);
+            renderer.drawPickerNotice(screen, pickerNotice(feedback), failed);
         }
         try term.present();
     }
+}
+
+/// Interactive notices and errors outrank recovery warnings; warnings
+/// outrank transient info messages.
+fn interactiveMessage(message: ?Message) bool {
+    return message != null and message.? != .info;
+}
+
+fn feedbackMessage(message: ?Message, warning: ?Message) ?Message {
+    if (interactiveMessage(message)) return message;
+    return warning orelse message;
+}
+
+fn pickerNotice(message: ?Message) ?Message {
+    const current = message orelse return null;
+    return switch (current) {
+        .notice => current,
+        .info, .err => null,
+    };
 }
 
 /// A prompt takes input focus without changing the document mode.
@@ -1566,11 +1610,13 @@ test "discarded input reports a message without cancelling a prompt or typing" {
     try std.testing.expect(!try app.dispatch(.{ .input_discarded = {} }));
     try std.testing.expectEqual(.command, std.meta.activeTag(app.focus));
     try std.testing.expectEqualStrings("", app.prompt.text.items);
-    try std.testing.expectEqualStrings(discard_notice, app.message.?.notice);
+    const retry: Message = .{ .notice = "Recovery write failed" };
+    try std.testing.expectEqualStrings(discard_notice, feedbackMessage(app.message, retry).?.notice);
     try std.testing.expect(app.bottom_only);
     try press(&app, .char('q'));
     try std.testing.expectEqualStrings("q", app.prompt.text.items);
     try std.testing.expect(app.message == null);
+    try std.testing.expectEqualStrings(retry.notice, feedbackMessage(app.message, retry).?.notice);
 
     app.message = .{ .info = "kept" };
     try press(&app, .char('w'));
@@ -1600,6 +1646,8 @@ test "invalid pasted text leaves every prompt, picker and the document as they w
         fn rejected(a: *App, text: []const u8, cursor: usize) !void {
             try std.testing.expect(!try a.dispatch(.{ .paste = "ok\xff" }));
             try std.testing.expectEqualStrings(invalid_paste_notice, a.message.?.notice);
+            const shown = feedbackMessage(a.message, .{ .notice = "Recovery write failed" });
+            try std.testing.expectEqualStrings(invalid_paste_notice, pickerNotice(shown).?.notice);
             try std.testing.expectEqualStrings(text, a.prompt.text.items);
             try std.testing.expectEqual(cursor, a.prompt.cursor);
         }

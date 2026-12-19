@@ -1223,6 +1223,31 @@ test "backspace stays at the cut when another cursor already deleted the closer"
     try expectText(&buffer, "x(())az");
 }
 
+test "backspace keeps backward insert cursors across a deleted pair and line break" {
+    const gpa = std.testing.allocator;
+    var buffer = try Buffer.init(gpa, "()\nabc\n", null);
+    defer buffer.deinit();
+    var registers: Registers = .init(gpa);
+    defer registers.deinit();
+    var state: search.Search = .{ .gpa = gpa };
+    defer state.deinit();
+    var view = try View.init(&buffer, .point(0), &keymap.default, &registers, &state);
+    defer view.deinit();
+
+    try press(&view, "jClkvgli");
+    try std.testing.expectEqual(Mode.insert, view.mode);
+    try expectSelections(&view, &.{
+        .{ .anchor = 2, .head = 1 },
+        .{ .anchor = 6, .head = 3 },
+    });
+    try press(&view, "<bs>X<esc>");
+    try expectText(&buffer, "Xabc\n");
+    try press(&view, "u");
+    try expectText(&buffer, "()\nabc\n");
+    try press(&view, "U");
+    try expectText(&buffer, "Xabc\n");
+}
+
 test "View skips an existing closer cleanly and pastes literally" {
     const gpa = std.testing.allocator;
     var registers: Registers = .init(gpa);

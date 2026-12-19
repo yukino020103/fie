@@ -300,10 +300,19 @@
 
 "lambda" @keyword.function
 
-[
-  "import"
-  "from"
-] @keyword.import
+"import" @keyword.import
+
+(import_from_statement
+  "from" @keyword.import)
+
+(future_import_statement
+  "from" @keyword.import)
+
+(yield
+  "from" @keyword)
+
+(raise_statement
+  "from" @keyword.exception)
 
 [
   "async"
